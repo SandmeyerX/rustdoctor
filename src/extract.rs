@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use rustdoc_types::{
     AssocItemConstraintKind, Crate, GenericArg, GenericArgs, GenericBound, GenericParamDef,
-    GenericParamDefKind, Generics, Id, Item, ItemEnum, Path, StructKind, Term, Type, VariantKind,
-    WherePredicate,
+    GenericParamDefKind, Generics, Id, Impl, Item, ItemEnum, Path, StructKind, Term, Type,
+    VariantKind, WherePredicate,
 };
 
 use crate::hash::stable_id;
@@ -26,15 +26,104 @@ pub fn extract(krate: &Crate) -> Vec<Unit> {
         .get(&krate.root)
         .and_then(|item| item.name.clone())
         .unwrap_or_default();
-    let mut extractor = Extractor {
-        krate,
-        visited: HashSet::new(),
-        units: Vec::new(),
-        crate_name,
-        crate_version: krate.crate_version.clone(),
+    let parents = parent_map(krate);
+    let mut units = Vec::new();
+    for (id, item) in &krate.index {
+        let Some(source) = &item.docs else {
+            continue;
+        };
+        if source.trim().is_empty() {
+            continue;
+        }
+        let path = item_path(krate, &parents, *id);
+        let kind = kind_name(&item.inner).to_string();
+        let signature = signature(item, &path);
+        let span = item.span.as_ref().map(|span| {
+            format!(
+                "{}:{}:{}",
+                span.filename.display(),
+                span.begin.0,
+                span.begin.1
+            )
+        });
+        let unit_id = stable_id(&[&path, &kind, source]);
+        units.push(Unit {
+            id: unit_id,
+            path,
+            kind,
+            signature,
+            source: source.clone(),
+            span,
+            crate_name: crate_name.clone(),
+            crate_version: krate.crate_version.clone(),
+        });
+    }
+    units.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    units
+}
+
+fn parent_map(krate: &Crate) -> HashMap<Id, Id> {
+    let mut parents = HashMap::new();
+    for (id, item) in &krate.index {
+        for child in children(item) {
+            parents.insert(child, *id);
+        }
+    }
+    parents
+}
+
+fn children(item: &Item) -> Vec<Id> {
+    match &item.inner {
+        ItemEnum::Module(module) => module.items.clone(),
+        ItemEnum::Union(union) => union.fields.iter().chain(&union.impls).copied().collect(),
+        ItemEnum::Struct(struct_) => struct_fields(&struct_.kind)
+            .into_iter()
+            .chain(struct_.impls.iter().copied())
+            .collect(),
+        ItemEnum::Enum(enum_) => enum_.variants.iter().chain(&enum_.impls).copied().collect(),
+        ItemEnum::Variant(variant) => variant_fields(&variant.kind),
+        ItemEnum::Trait(trait_) => trait_
+            .items
+            .iter()
+            .chain(&trait_.implementations)
+            .copied()
+            .collect(),
+        ItemEnum::Impl(impl_) => impl_.items.clone(),
+        ItemEnum::Primitive(primitive) => primitive.impls.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn item_path(krate: &Crate, parents: &HashMap<Id, Id>, id: Id) -> String {
+    let Some(item) = krate.index.get(&id) else {
+        return String::new();
     };
-    extractor.walk(krate.root, &[], None);
-    extractor.units
+    if let Some(summary) = krate.paths.get(&id)
+        && summary.crate_id == 0
+    {
+        return summary.path.join("::");
+    }
+    let name = item.name.clone().unwrap_or_default();
+    if let ItemEnum::Impl(impl_) = &item.inner {
+        return ImplCtx::new(krate, impl_).impl_path();
+    }
+    match parents.get(&id).and_then(|parent| krate.index.get(parent)) {
+        Some(parent) => match &parent.inner {
+            ItemEnum::Impl(impl_) => {
+                let ctx = ImplCtx::new(krate, impl_);
+                if name.is_empty() {
+                    ctx.impl_path()
+                } else {
+                    ctx.item_path(&name)
+                }
+            }
+            _ => {
+                let parent_path = item_path(krate, parents, parents[&id]);
+                join_path(&parent_path, &name)
+            }
+        },
+        None => name,
+    }
 }
 
 struct ImplCtx {
@@ -43,6 +132,16 @@ struct ImplCtx {
 }
 
 impl ImplCtx {
+    fn new(krate: &Crate, impl_: &Impl) -> Self {
+        Self {
+            self_ty: resolved_type(krate, &impl_.for_),
+            trait_: impl_
+                .trait_
+                .as_ref()
+                .map(|trait_| resolved_path(krate, trait_)),
+        }
+    }
+
     fn item_path(&self, name: &str) -> String {
         match &self.trait_ {
             Some(trait_) => format!("<{self_ty} as {trait_}>::{name}", self_ty = self.self_ty),
@@ -58,130 +157,33 @@ impl ImplCtx {
     }
 }
 
-struct Extractor<'a> {
-    krate: &'a Crate,
-    visited: HashSet<Id>,
-    units: Vec<Unit>,
-    crate_name: String,
-    crate_version: Option<String>,
-}
-
-impl Extractor<'_> {
-    fn walk(&mut self, id: Id, module_path: &[String], impl_ctx: Option<&ImplCtx>) {
-        if !self.visited.insert(id) {
-            return;
-        }
-        let Some(item) = self.krate.index.get(&id) else {
-            return;
-        };
-
-        let name = item.name.clone().unwrap_or_default();
-        let path = match impl_ctx {
-            Some(ctx) if !name.is_empty() => ctx.item_path(&name),
-            Some(ctx) => ctx.impl_path(),
-            None => join_path(module_path, &name),
-        };
-
-        let mut path_components = module_path.to_vec();
-        if !name.is_empty() {
-            path_components.push(name.clone());
-        }
-
-        if let Some(docs) = &item.docs
-            && !docs.trim().is_empty()
-        {
-            let kind = kind_name(&item.inner).to_string();
-            let signature = signature(item, &path);
-            let span = item.span.as_ref().map(|span| {
-                format!(
-                    "{}:{}:{}",
-                    span.filename.display(),
-                    span.begin.0,
-                    span.begin.1
-                )
-            });
-            let id = stable_id(&[&path, &kind, docs]);
-            self.units.push(Unit {
-                id,
-                path: path.clone(),
-                kind,
-                signature,
-                source: docs.clone(),
-                span,
-                crate_name: self.crate_name.clone(),
-                crate_version: self.crate_version.clone(),
-            });
-        }
-
-        match &item.inner {
-            ItemEnum::Module(module) => {
-                for child in &module.items {
-                    self.walk(*child, &path_components, None);
-                }
-            }
-            ItemEnum::Struct(struct_) => {
-                for field in struct_fields(&struct_.kind) {
-                    self.walk(field, &path_components, None);
-                }
-                for impl_id in &struct_.impls {
-                    self.walk(*impl_id, &[], None);
-                }
-            }
-            ItemEnum::Union(union) => {
-                for field in &union.fields {
-                    self.walk(*field, &path_components, None);
-                }
-                for impl_id in &union.impls {
-                    self.walk(*impl_id, &[], None);
-                }
-            }
-            ItemEnum::Enum(enum_) => {
-                for variant in &enum_.variants {
-                    self.walk(*variant, &path_components, None);
-                }
-                for impl_id in &enum_.impls {
-                    self.walk(*impl_id, &[], None);
-                }
-            }
-            ItemEnum::Variant(variant) => {
-                for field in variant_fields(&variant.kind) {
-                    self.walk(field, &path_components, None);
-                }
-            }
-            ItemEnum::Trait(trait_) => {
-                for child in &trait_.items {
-                    self.walk(*child, &path_components, None);
-                }
-                for impl_id in &trait_.implementations {
-                    self.walk(*impl_id, &[], None);
-                }
-            }
-            ItemEnum::Impl(impl_) => {
-                let ctx = ImplCtx {
-                    self_ty: type_str(&impl_.for_),
-                    trait_: impl_.trait_.as_ref().map(path_str),
-                };
-                for child in &impl_.items {
-                    self.walk(*child, &[], Some(&ctx));
-                }
-            }
-            ItemEnum::Primitive(primitive) => {
-                for impl_id in &primitive.impls {
-                    self.walk(*impl_id, &[], None);
-                }
-            }
-            _ => {}
-        }
+fn resolved_type(krate: &Crate, ty: &Type) -> String {
+    match ty {
+        Type::ResolvedPath(path) => resolved_path(krate, path),
+        _ => type_str(ty),
     }
 }
 
-fn join_path(module_path: &[String], name: &str) -> String {
+fn resolved_path(krate: &Crate, path: &Path) -> String {
+    match krate.paths.get(&path.id) {
+        Some(summary) if summary.crate_id == 0 => {
+            let mut out = summary.path.join("::");
+            if let Some(args) = &path.args {
+                out.push_str(&generic_args_str(args));
+            }
+            out
+        }
+        _ => path_str(path),
+    }
+}
+
+fn join_path(parent: &str, name: &str) -> String {
     if name.is_empty() {
-        module_path.join("::")
-    } else if module_path.is_empty() {
+        parent.to_string()
+    } else if parent.is_empty() {
         name.to_string()
     } else {
-        format!("{}::{name}", module_path.join("::"))
+        format!("{parent}::{name}")
     }
 }
 
@@ -432,9 +434,9 @@ fn generic_param_str(param: &GenericParamDef) -> String {
 
 fn where_predicate_str(predicate: &WherePredicate) -> String {
     match predicate {
-        WherePredicate::BoundPredicate {
-            type_, bounds, ..
-        } => format!("{}: {}", type_str(type_), bounds_str(bounds)),
+        WherePredicate::BoundPredicate { type_, bounds, .. } => {
+            format!("{}: {}", type_str(type_), bounds_str(bounds))
+        }
         WherePredicate::LifetimePredicate { lifetime, outlives } => {
             let mut out = format!("'{lifetime}: ");
             for (index, other) in outlives.iter().enumerate() {
@@ -453,11 +455,7 @@ fn where_predicate_str(predicate: &WherePredicate) -> String {
 }
 
 fn bounds_str(bounds: &[GenericBound]) -> String {
-    bounds
-        .iter()
-        .map(bound_str)
-        .collect::<Vec<_>>()
-        .join(" + ")
+    bounds.iter().map(bound_str).collect::<Vec<_>>().join(" + ")
 }
 
 fn bound_str(bound: &GenericBound) -> String {

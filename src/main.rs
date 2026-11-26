@@ -146,6 +146,7 @@ fn cmd_translate(args: &[String]) -> Result<(), String> {
         match translate::translate_unit(translator.as_ref(), unit, max_chars) {
             Ok(translation) => {
                 translated += 1;
+                existing.insert(unit.source.clone(), translation.clone());
                 records.push(TranslationRecord {
                     id: unit.id.clone(),
                     path: unit.path.clone(),
@@ -233,6 +234,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         "--backend".to_string(),
         backend.to_string(),
     ];
+    if translations_path.exists() {
+        translate_args.push("--existing".to_string());
+        translate_args.push(translations_path.display().to_string());
+    }
     for key in [
         "endpoint",
         "model",
