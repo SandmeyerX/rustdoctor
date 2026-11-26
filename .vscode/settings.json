@@ -1,0 +1,18 @@
+{
+  // 1. 让 rust-analyzer 忽略该文件夹，不进行分析和索引
+  "rust-analyzer.files.excludeDirs": [
+    "rust", "ryu"
+  ],
+  // 2. 在 VS Code 的文件资源管理器中隐藏该文件夹
+//   "files.exclude": {
+//     "你的大型文件夹名称/**": true
+//   },
+  // 3. 在全局搜索中排除该文件夹，避免搜索时遍历大量无关文件
+  "search.exclude": {
+    "rust/**": true
+  },
+  // 4. （可选但建议）让 VS Code 的文件监视器也忽略它，减少系统资源占用
+  "files.watcherExclude": {
+    "**/rust/**": true
+  }
+}
