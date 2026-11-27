@@ -113,13 +113,16 @@ fn unmask_exact(translated: &str, slots: &[Slot]) -> Result<String, String> {
         };
         let token_end = end + '⟧'.len_utf8();
         let token = &after[..token_end];
-        let index = parse_placeholder(token)
-            .ok_or_else(|| format!("invalid placeholder {token:?}"))?;
+        let index =
+            parse_placeholder(token).ok_or_else(|| format!("invalid placeholder {token:?}"))?;
         let Some(slot) = slots.get(index) else {
             return Err(format!("placeholder index {index} out of range"));
         };
         if seen[index] {
-            return Err(format!("placeholder {} appears more than once", slot.placeholder));
+            return Err(format!(
+                "placeholder {} appears more than once",
+                slot.placeholder
+            ));
         }
         seen[index] = true;
         out.push_str(&slot.original);
@@ -138,10 +141,7 @@ fn unmask_exact(translated: &str, slots: &[Slot]) -> Result<String, String> {
 }
 
 fn parse_placeholder(token: &str) -> Option<usize> {
-    let inner = token
-        .strip_prefix('⟦')?
-        .strip_suffix('⟧')?
-        .trim();
+    let inner = token.strip_prefix('⟦')?.strip_suffix('⟧')?.trim();
     let digits = inner.strip_prefix("RD")?.trim();
     digits.parse().ok()
 }

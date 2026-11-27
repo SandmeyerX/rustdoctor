@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use map::TranslationRecord;
-use translate::{MockTranslator, OpenAiTranslator, Translator};
-
-use crate::translate::HyMT2Translator;
+use translate::{Translator, MockTranslator, OpenAiTranslator, HyMT2Translator};
 
 fn main() -> ExitCode {
     match run() {
