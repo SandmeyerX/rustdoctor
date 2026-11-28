@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,19 +64,33 @@ pub fn read_translations(path: &Path) -> Result<Vec<TranslationRecord>, String> 
     Ok(records)
 }
 
-pub fn write_translations(path: &Path, records: &[TranslationRecord]) -> Result<(), String> {
-    let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    for record in records {
-        serde_json::to_writer(&mut writer, record)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        writer
-            .write_all(b"\n")
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+pub struct TranslationsWriter {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+impl TranslationsWriter {
+    pub fn create(path: &Path) -> Result<Self, String> {
+        let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: BufWriter::new(file),
+        })
     }
-    writer
-        .flush()
-        .map_err(|error| format!("{}: {error}", path.display()))
+
+    pub fn write(&mut self, record: &TranslationRecord) -> Result<(), String> {
+        serde_json::to_writer(&mut self.writer, record)
+            .map_err(|error| format!("{}: {error}", self.path.display()))?;
+        self.writer
+            .write_all(b"\n")
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.writer
+            .flush()
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
 }
 
 pub fn write_map(path: &Path, records: &[TranslationRecord]) -> Result<usize, String> {

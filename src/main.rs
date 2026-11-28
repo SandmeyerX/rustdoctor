@@ -9,13 +9,17 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use indicatif::{ProgressBar, ProgressStyle};
 use map::TranslationRecord;
 use translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
@@ -23,25 +27,42 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
         print_usage();
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     let args: Vec<String> = args.collect();
-    match command.as_str() {
-        "extract" => cmd_extract(&args),
-        "translate" => cmd_translate(&args),
-        "map" => cmd_map(&args),
-        "run" => cmd_run(&args),
-        "debug" => cmd_debug(&args),
+    let interrupted = match command.as_str() {
+        "extract" => {
+            cmd_extract(&args)?;
+            false
+        }
+        "translate" => cmd_translate(&args)?,
+        "map" => {
+            cmd_map(&args)?;
+            false
+        }
+        "run" => {
+            cmd_run(&args)?;
+            false
+        }
+        "debug" => {
+            cmd_debug(&args)?;
+            false
+        }
         "help" | "--help" | "-h" => {
             print_usage();
-            Ok(())
+            false
         }
-        other => Err(format!("unknown command: {other}")),
-    }
+        other => return Err(format!("unknown command: {other}")),
+    };
+    Ok(if interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn cmd_extract(args: &[String]) -> Result<(), String> {
@@ -94,7 +115,7 @@ fn extract_dir(dir: &Path) -> Result<Vec<extract::Unit>, String> {
     Ok(units)
 }
 
-fn cmd_translate(args: &[String]) -> Result<(), String> {
+fn cmd_translate(args: &[String]) -> Result<bool, String> {
     let options = Options::parse(args)?;
     let units_path = options.require("units")?;
     let out_path = options.require("out")?;
@@ -156,61 +177,97 @@ fn cmd_translate(args: &[String]) -> Result<(), String> {
         .get("limit")
         .map(|value| value.parse().map_err(|_| "invalid --limit".to_string()))
         .transpose()?;
+    let total = limit.map_or(units.len(), |limit| limit.min(units.len()));
 
-    let mut records = Vec::with_capacity(units.len());
+    let progress = ProgressBar::new(total as u64);
+    progress.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {wide_msg}",
+        )
+        .map_err(|error| format!("invalid progress template: {error}"))?
+        .progress_chars("=>-"),
+    );
+    progress.enable_steady_tick(Duration::from_millis(200));
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&interrupted);
+        if let Err(error) = ctrlc::set_handler(move || {
+            if flag.swap(true, Ordering::SeqCst) {
+                // Second Ctrl+C: leave immediately. Completed records are flushed.
+                std::process::exit(130);
+            }
+        }) {
+            eprintln!("warning: failed to install Ctrl+C handler: {error}");
+        }
+    }
+
+    let mut output = map::TranslationsWriter::create(Path::new(&out_path))?;
     let mut reused = 0;
     let mut translated = 0;
     let mut failed = 0;
+    let mut written = 0;
 
-    for (index, unit) in units.iter().enumerate() {
-        if let Some(limit) = limit
-            && index >= limit
-        {
+    for unit in units.iter().take(total) {
+        if interrupted.load(Ordering::SeqCst) {
             break;
         }
-        if let Some(translation) = existing.get(&unit.source) {
+        progress.set_message(unit.path.clone());
+        let record = if let Some(translation) = existing.get(&unit.source) {
             reused += 1;
-            records.push(TranslationRecord {
+            TranslationRecord {
                 id: unit.id.clone(),
                 path: unit.path.clone(),
                 kind: unit.kind.clone(),
                 source: unit.source.clone(),
                 translation: translation.clone(),
                 status: "ok".to_string(),
-            });
-            continue;
-        }
-        match translate::translate_unit(translator.as_ref(), unit, max_chars) {
-            Ok(translation) => {
-                translated += 1;
-                existing.insert(unit.source.clone(), translation.clone());
-                records.push(TranslationRecord {
-                    id: unit.id.clone(),
-                    path: unit.path.clone(),
-                    kind: unit.kind.clone(),
-                    source: unit.source.clone(),
-                    translation,
-                    status: "ok".to_string(),
-                });
             }
-            Err(error) => {
-                failed += 1;
-                eprintln!("warning: {}: {error}", unit.path);
-                records.push(TranslationRecord {
-                    id: unit.id.clone(),
-                    path: unit.path.clone(),
-                    kind: unit.kind.clone(),
-                    source: unit.source.clone(),
-                    translation: unit.source.clone(),
-                    status: "error".to_string(),
-                });
+        } else {
+            match translate::translate_unit(translator.as_ref(), unit, max_chars) {
+                Ok(translation) => {
+                    translated += 1;
+                    existing.insert(unit.source.clone(), translation.clone());
+                    TranslationRecord {
+                        id: unit.id.clone(),
+                        path: unit.path.clone(),
+                        kind: unit.kind.clone(),
+                        source: unit.source.clone(),
+                        translation,
+                        status: "ok".to_string(),
+                    }
+                }
+                Err(error) => {
+                    failed += 1;
+                    progress.suspend(|| eprintln!("warning: {}: {error}", unit.path));
+                    TranslationRecord {
+                        id: unit.id.clone(),
+                        path: unit.path.clone(),
+                        kind: unit.kind.clone(),
+                        source: unit.source.clone(),
+                        translation: unit.source.clone(),
+                        status: "error".to_string(),
+                    }
+                }
             }
-        }
+        };
+        output.write(&record)?;
+        output.flush()?;
+        written += 1;
+        progress.inc(1);
     }
 
-    map::write_translations(Path::new(&out_path), &records)?;
+    output.flush()?;
+
+    if interrupted.load(Ordering::SeqCst) && written < total {
+        progress.abandon_with_message(format!("interrupted ({written}/{total})"));
+        println!("interrupted; saved {written} translation records -> {out_path}");
+        return Ok(true);
+    }
+
+    progress.finish_with_message("done");
     println!("translated {translated}, reused {reused}, failed {failed} -> {out_path}");
-    Ok(())
+    Ok(false)
 }
 
 fn cmd_map(args: &[String]) -> Result<(), String> {
@@ -373,7 +430,10 @@ Commands:\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\
   mock       prefix each prose line with 【译】\n\
-  openai     POST to an OpenAI-compatible /v1/chat/completions endpoint\n"
+  openai     POST to an OpenAI-compatible /v1/chat/completions endpoint\n\n\
+Interrupt:\n\
+  Ctrl+C finishes the current item, saves completed translations, and exits with code 130.\n\
+  Press Ctrl+C again to exit immediately.\n"
     );
 }
 
