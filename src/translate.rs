@@ -33,19 +33,56 @@ pub fn translate_unit(
 }
 
 fn split_chunks(text: &str, max_chars: usize) -> Vec<&str> {
-    if text.len() <= max_chars {
+    if max_chars == 0 || text.len() <= max_chars {
         return vec![text];
     }
+
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < text.len() {
-        let limit = (start + max_chars).min(text.len());
-        let split = text[start..limit]
-            .rfind("\n\n")
-            .map(|offset| start + offset + 2)
-            .unwrap_or(limit);
-        chunks.push(&text[start..split]);
-        start = split;
+        let mut end = (start + max_chars).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // max_chars is smaller than the next character
+            end = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        // Never cut through a ⟦RDn⟧ placeholder: back up to its opening
+        // bracket, or extend past it when it starts the chunk and is longer
+        // than max_chars.
+        if end < text.len()
+            && let Some(offset) = text[start..end].rfind('⟦')
+        {
+            let open = start + offset;
+            if !text[open..end].contains('⟧') {
+                if open > start {
+                    end = open;
+                } else if let Some(offset) = text[end..].find('⟧') {
+                    end += offset + '⟧'.len_utf8();
+                }
+            }
+        }
+
+        let split = if end == text.len() {
+            end
+        } else {
+            text[start..end]
+                .rfind("\n\n")
+                .map(|offset| start + offset + 2)
+                .filter(|&split| split > start)
+                .unwrap_or(end)
+        };
+        if split == start {
+            // Guarantee forward progress on malformed input.
+            let next = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            chunks.push(&text[start..next]);
+            start = next;
+        } else {
+            chunks.push(&text[start..split]);
+            start = split;
+        }
     }
     chunks
 }

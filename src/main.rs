@@ -4,14 +4,14 @@ mod map;
 mod md;
 mod translate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use map::TranslationRecord;
-use translate::{Translator, MockTranslator, OpenAiTranslator, HyMT2Translator};
+use translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 
 fn main() -> ExitCode {
     match run() {
@@ -46,13 +46,52 @@ fn run() -> Result<(), String> {
 
 fn cmd_extract(args: &[String]) -> Result<(), String> {
     let options = Options::parse(args)?;
-    let json_path = options.require("json")?;
     let out_path = options.require("out")?;
-    let krate = load_json(&json_path)?;
-    let units = extract::extract(&krate);
+    let units = match (options.get("json"), options.get("json-dir")) {
+        (Some(_), Some(_)) => return Err("use either --json or --json-dir".to_string()),
+        (None, None) => return Err("missing --json or --json-dir".to_string()),
+        (Some(json), None) => extract::extract(&load_json(json)?),
+        (None, Some(dir)) => extract_dir(Path::new(dir))?,
+    };
     map::write_units(Path::new(&out_path), &units)?;
     println!("extracted {} translation units -> {out_path}", units.len());
     Ok(())
+}
+
+fn extract_dir(dir: &Path) -> Result<Vec<extract::Unit>, String> {
+    let mut json_paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
+        let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            json_paths.push(path);
+        }
+    }
+    json_paths.sort();
+    if json_paths.is_empty() {
+        return Err(format!("no *.json files in {}", dir.display()));
+    }
+
+    let mut units = Vec::new();
+    let mut seen = HashSet::new();
+    for path in &json_paths {
+        let krate = load_json(&path.display().to_string())?;
+        for unit in extract::extract(&krate) {
+            if seen.insert(unit.id.clone()) {
+                units.push(unit);
+            }
+        }
+    }
+    units.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
+    println!(
+        "merged {} JSON files, {} unique units",
+        json_paths.len(),
+        units.len()
+    );
+    Ok(units)
 }
 
 fn cmd_translate(args: &[String]) -> Result<(), String> {
@@ -327,7 +366,7 @@ fn print_usage() {
     println!(
         "rustdoctor <command> [options]\n\n\
 Commands:\n\
-  extract    --json <rustdoc.json> --out <units.jsonl>\n\
+  extract    (--json <rustdoc.json> | --json-dir <dir>) --out <units.jsonl>\n\
   translate  --units <units.jsonl> --out <translations.jsonl> [--backend mock|openai] [--existing <file>] [--limit N]\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
