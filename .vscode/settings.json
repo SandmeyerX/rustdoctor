@@ -4,9 +4,9 @@
     "rust", "ryu"
   ],
   // 2. 在 VS Code 的文件资源管理器中隐藏该文件夹
-//   "files.exclude": {
-//     "你的大型文件夹名称/**": true
-//   },
+  "files.exclude": {
+    "rust/**": true
+  },
   // 3. 在全局搜索中排除该文件夹，避免搜索时遍历大量无关文件
   "search.exclude": {
     "rust/**": true
