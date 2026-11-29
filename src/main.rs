@@ -298,12 +298,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let mut json_args = vec![
         "--crate-name".to_string(),
-        crate_name.to_string(),
+        crate_name.clone(),
         "--edition".to_string(),
         edition.to_string(),
         "--crate-type".to_string(),
         "lib".to_string(),
-        source.to_string(),
+        source.clone(),
         "-o".to_string(),
         json_dir.display().to_string(),
         "--output-format".to_string(),
@@ -358,12 +358,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&html_dir).map_err(|error| format!("{}: {error}", html_dir.display()))?;
     let mut html_args = vec![
         "--crate-name".to_string(),
-        crate_name.to_string(),
+        crate_name.clone(),
         "--edition".to_string(),
         edition.to_string(),
         "--crate-type".to_string(),
         "lib".to_string(),
-        source.to_string(),
+        source.clone(),
         "-o".to_string(),
         html_dir.display().to_string(),
     ];

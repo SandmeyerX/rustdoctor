@@ -108,19 +108,16 @@ fn item_path(krate: &Crate, parents: &HashMap<Id, Id>, id: Id) -> String {
         return ImplCtx::new(krate, impl_).impl_path();
     }
     match parents.get(&id).and_then(|parent| krate.index.get(parent)) {
-        Some(parent) => match &parent.inner {
-            ItemEnum::Impl(impl_) => {
-                let ctx = ImplCtx::new(krate, impl_);
-                if name.is_empty() {
-                    ctx.impl_path()
-                } else {
-                    ctx.item_path(&name)
-                }
+        Some(parent) => if let ItemEnum::Impl(impl_) = &parent.inner {
+            let ctx = ImplCtx::new(krate, impl_);
+            if name.is_empty() {
+                ctx.impl_path()
+            } else {
+                ctx.item_path(&name)
             }
-            _ => {
-                let parent_path = item_path(krate, parents, parents[&id]);
-                join_path(&parent_path, &name)
-            }
+        } else {
+            let parent_path = item_path(krate, parents, parents[&id]);
+            join_path(&parent_path, &name)
         },
         None => name,
     }
