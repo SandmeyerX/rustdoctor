@@ -1,3 +1,4 @@
+mod builtin_docs;
 mod extract;
 mod hash;
 mod map;
@@ -68,15 +69,38 @@ fn run() -> Result<ExitCode, String> {
 fn cmd_extract(args: &[String]) -> Result<(), String> {
     let options = Options::parse(args)?;
     let out_path = options.require("out")?;
-    let units = match (options.get("json"), options.get("json-dir")) {
+    let mut units = match (options.get("json"), options.get("json-dir")) {
         (Some(_), Some(_)) => return Err("use either --json or --json-dir".to_string()),
         (None, None) => return Err("missing --json or --json-dir".to_string()),
         (Some(json), None) => extract::extract(&load_json(json)?),
         (None, Some(dir)) => extract_dir(Path::new(dir))?,
     };
+    let mut builtin = 0;
+    if let Some(dir) = options.get("builtin-docs") {
+        let extra = builtin_docs::extract(Path::new(dir))?;
+        builtin = extra.len();
+        merge_units(&mut units, extra);
+    }
     map::write_units(Path::new(&out_path), &units)?;
-    println!("extracted {} translation units -> {out_path}", units.len());
+    if builtin > 0 {
+        println!(
+            "extracted {} translation units ({builtin} builtin docs) -> {out_path}",
+            units.len()
+        );
+    } else {
+        println!("extracted {} translation units -> {out_path}", units.len());
+    }
     Ok(())
+}
+
+fn merge_units(units: &mut Vec<extract::Unit>, extra: Vec<extract::Unit>) {
+    let mut seen: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
+    for unit in extra {
+        if seen.insert(unit.id.clone()) {
+            units.push(unit);
+        }
+    }
+    units.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
 }
 
 fn extract_dir(dir: &Path) -> Result<Vec<extract::Unit>, String> {
@@ -423,7 +447,7 @@ fn print_usage() {
     println!(
         "rustdoctor <command> [options]\n\n\
 Commands:\n\
-  extract    (--json <rustdoc.json> | --json-dir <dir>) --out <units.jsonl>\n\
+  extract    (--json <rustdoc.json> | --json-dir <dir>) --out <units.jsonl> [--builtin-docs <core/src>]\n\
   translate  --units <units.jsonl> --out <translations.jsonl> [--backend mock|openai] [--existing <file>] [--limit N]\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
