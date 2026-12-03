@@ -1,10 +1,3 @@
-mod builtin_docs;
-mod extract;
-mod hash;
-mod map;
-mod md;
-mod translate;
-
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -14,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use doctor_core::map::TranslationRecord;
+use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
+use doctor_core::{builtin_docs, extract, map, md, translate};
 use indicatif::{ProgressBar, ProgressStyle};
-use map::TranslationRecord;
-use translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 
 fn main() -> ExitCode {
     match run() {

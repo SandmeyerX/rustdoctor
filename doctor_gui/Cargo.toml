@@ -1,0 +1,7 @@
+[package]
+name = "doctor_gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+doctor_core = { path = "../doctor_core" }
