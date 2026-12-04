@@ -7,6 +7,8 @@ pub trait Translator {
     fn translate(&self, unit: &Unit, masked_text: &str) -> Result<String, String>;
 }
 
+const MAX_ATTEMPTS: usize = 2;
+
 pub fn translate_unit(
     translator: &dyn Translator,
     unit: &Unit,
@@ -17,19 +19,37 @@ pub fn translate_unit(
         return Ok(unit.source.clone());
     }
 
-    let mut translated = String::new();
-    for (index, chunk) in split_chunks(&masked.text, max_chars)
-        .into_iter()
-        .enumerate()
-    {
-        if index != 0 && !translated.ends_with("\n\n") {
-            translated.push_str("\n\n");
+    let mut last_error = String::new();
+    for _ in 0..MAX_ATTEMPTS {
+        let mut translated = String::new();
+        let mut request_error = None;
+        for (index, chunk) in split_chunks(&masked.text, max_chars)
+            .into_iter()
+            .enumerate()
+        {
+            if index != 0 && !translated.ends_with("\n\n") {
+                translated.push_str("\n\n");
+            }
+            match translator.translate(unit, chunk) {
+                Ok(part) => translated.push_str(&part),
+                Err(error) => {
+                    request_error = Some(error);
+                    break;
+                }
+            }
         }
-        let part = translator.translate(unit, chunk)?;
-        translated.push_str(&part);
+        if let Some(error) = request_error {
+            last_error = error;
+            continue;
+        }
+
+        match md::unmask(&translated, &masked.slots) {
+            Ok(value) => return Ok(value),
+            Err(error) => last_error = error,
+        }
     }
 
-    md::unmask(&translated, &masked.slots)
+    Err(last_error)
 }
 
 fn split_chunks(text: &str, max_chars: usize) -> Vec<&str> {

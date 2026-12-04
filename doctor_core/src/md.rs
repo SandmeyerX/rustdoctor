@@ -2,10 +2,45 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotKind {
+    InlineCode,
+    Inline,
+    Link,
+    Block,
+}
+
+impl SlotKind {
+    fn priority(self) -> u8 {
+        match self {
+            SlotKind::InlineCode => 0,
+            SlotKind::Inline => 1,
+            SlotKind::Link => 2,
+            SlotKind::Block => 3,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        if other.priority() > self.priority() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Repeating inline markup is harmless: the translation often needs to
+    /// name a code item twice ("returns it" -> "返回该 `Ident`"). Repeating a
+    /// block would duplicate an entire code sample, so blocks stay strict.
+    pub fn allows_repeat(self) -> bool {
+        self != SlotKind::Block
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Slot {
     pub placeholder: String,
     pub original: String,
+    pub kind: SlotKind,
 }
 
 #[derive(Debug, Clone)]
@@ -19,38 +54,38 @@ pub fn mask(source: &str) -> Masked {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
-    let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
-    let mut stack: Vec<(TagEnd, Option<usize>)> = Vec::new();
+    let mut ranges: Vec<(Range<usize>, SlotKind)> = Vec::new();
+    let mut stack: Vec<(TagEnd, Option<(usize, SlotKind)>)> = Vec::new();
 
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 let protect = match &tag {
-                    Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) => true,
-                    Tag::Link { .. } | Tag::Image { .. } => true,
-                    _ => false,
+                    Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) => {
+                        Some(SlotKind::Block)
+                    }
+                    Tag::Link { .. } | Tag::Image { .. } => Some(SlotKind::Link),
+                    _ => None,
                 };
-                stack.push((tag.to_end(), protect.then_some(range.start)));
+                stack.push((tag.to_end(), protect.map(|kind| (range.start, kind))));
             }
             Event::End(end) => {
                 if let Some((expected, start)) = stack.pop() {
                     debug_assert_eq!(expected, end);
-                    if let Some(start) = start {
-                        let block = matches!(
-                            end,
-                            TagEnd::CodeBlock | TagEnd::HtmlBlock | TagEnd::MetadataBlock(_)
-                        );
-                        ranges.push((start..range.end, block));
+                    if let Some((start, kind)) = start {
+                        ranges.push((start..range.end, kind));
                     }
                 }
             }
-            Event::Code(_)
-            | Event::InlineMath(_)
+            Event::Code(_) => {
+                ranges.push((range, SlotKind::InlineCode));
+            }
+            Event::InlineMath(_)
             | Event::DisplayMath(_)
             | Event::Html(_)
             | Event::InlineHtml(_)
             | Event::FootnoteReference(_) => {
-                ranges.push((range, false));
+                ranges.push((range, SlotKind::Inline));
             }
             _ => {}
         }
@@ -65,23 +100,27 @@ pub fn mask(source: &str) -> Masked {
     let mut slots = Vec::with_capacity(ranges.len());
     let mut last = 0;
 
-    for (range, block) in ranges {
+    for (range, kind) in ranges {
         if range.start < last || range.end > source.len() || range.start >= range.end {
             continue;
         }
         text.push_str(&source[last..range.start]);
         let index = slots.len();
         let placeholder = format!("⟦RD{index}⟧");
-        if block && !text.ends_with('\n') && range.start != 0 {
+        if kind == SlotKind::Block && !text.ends_with('\n') && range.start != 0 {
             text.push('\n');
         }
         text.push_str(&placeholder);
-        if block && !source[range.end..].starts_with('\n') && range.end != source.len() {
+        if kind == SlotKind::Block
+            && !source[range.end..].starts_with('\n')
+            && range.end != source.len()
+        {
             text.push('\n');
         }
         slots.push(Slot {
             placeholder,
             original: source[range.clone()].to_string(),
+            kind,
         });
         last = range.end;
     }
@@ -118,7 +157,7 @@ fn unmask_exact(translated: &str, slots: &[Slot]) -> Result<String, String> {
         let Some(slot) = slots.get(index) else {
             return Err(format!("placeholder index {index} out of range"));
         };
-        if seen[index] {
+        if seen[index] && !slot.kind.allows_repeat() {
             return Err(format!(
                 "placeholder {} appears more than once",
                 slot.placeholder
@@ -146,24 +185,24 @@ fn parse_placeholder(token: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-fn merge_ranges(mut ranges: Vec<(Range<usize>, bool)>) -> Vec<(Range<usize>, bool)> {
+fn merge_ranges(mut ranges: Vec<(Range<usize>, SlotKind)>) -> Vec<(Range<usize>, SlotKind)> {
     ranges.retain(|(range, _)| range.start < range.end);
     ranges.sort_by_key(|(range, _)| (range.start, range.end));
-    let mut merged: Vec<(Range<usize>, bool)> = Vec::new();
-    for (range, block) in ranges {
-        if let Some((last, last_block)) = merged.last_mut()
+    let mut merged: Vec<(Range<usize>, SlotKind)> = Vec::new();
+    for (range, kind) in ranges {
+        if let Some((last, last_kind)) = merged.last_mut()
             && range.start <= last.end
         {
             last.end = last.end.max(range.end);
-            *last_block |= block;
+            *last_kind = last_kind.merge(kind);
         } else {
-            merged.push((range, block));
+            merged.push((range, kind));
         }
     }
     merged
 }
 
-fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, bool)> {
+fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, SlotKind)> {
     let mut ranges = Vec::new();
     let mut cursor = 0;
     while let Some(relative) = source[cursor..].find("http") {
@@ -201,14 +240,14 @@ fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, bool)> {
             }
         }
         if end > start + scheme_len {
-            ranges.push((start..end, false));
+            ranges.push((start..end, SlotKind::Link));
         }
         cursor = end.max(start + scheme_len);
     }
     ranges
 }
 
-fn scan_reference_definitions(source: &str) -> Vec<(Range<usize>, bool)> {
+fn scan_reference_definitions(source: &str) -> Vec<(Range<usize>, SlotKind)> {
     let mut ranges = Vec::new();
     let mut line_start = 0;
     for line in source.split_inclusive('\n') {
@@ -218,14 +257,14 @@ fn scan_reference_definitions(source: &str) -> Vec<(Range<usize>, bool)> {
             && let Some(close) = trimmed.find("]:")
             && close > 1
         {
-            ranges.push((line_start..line_end, true));
+            ranges.push((line_start..line_end, SlotKind::Block));
         }
         line_start = line_end;
     }
     ranges
 }
 
-fn scan_heading_attributes(source: &str) -> Vec<(Range<usize>, bool)> {
+fn scan_heading_attributes(source: &str) -> Vec<(Range<usize>, SlotKind)> {
     let mut ranges = Vec::new();
     let mut cursor = 0;
     while let Some(relative) = source[cursor..].find("{#") {
@@ -234,8 +273,46 @@ fn scan_heading_attributes(source: &str) -> Vec<(Range<usize>, bool)> {
             break;
         };
         let end = start + relative_end + 1;
-        ranges.push((start..end, false));
+        ranges.push((start..end, SlotKind::Inline));
         cursor = end;
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_inline_code_is_expanded() {
+        let masked = mask("If the cursor is pointing at a `Ident`, returns it.");
+        assert_eq!(masked.slots.len(), 1);
+        assert_eq!(masked.slots[0].kind, SlotKind::InlineCode);
+
+        let placeholder = &masked.slots[0].placeholder;
+        let translated = format!("如果光标指向一个{placeholder}，则返回该{placeholder}。");
+        let unmasked = unmask(&translated, &masked.slots).expect("inline repeats are allowed");
+        assert_eq!(unmasked, "如果光标指向一个`Ident`，则返回该`Ident`。");
+    }
+
+    #[test]
+    fn repeated_block_is_rejected() {
+        let masked = mask("Example:\n\n```rust\nlet value = 1;\n```\n");
+        assert_eq!(masked.slots.len(), 1);
+        assert_eq!(masked.slots[0].kind, SlotKind::Block);
+
+        let placeholder = &masked.slots[0].placeholder;
+        let translated = format!("示例：\n\n{placeholder}\n\n{placeholder}\n");
+        let error = unmask(&translated, &masked.slots).expect_err("block repeats are rejected");
+        assert!(error.contains("appears more than once"), "{error}");
+    }
+
+    #[test]
+    fn missing_inline_code_is_rejected() {
+        let masked = mask("Returns a `Span`.");
+        assert_eq!(masked.slots.len(), 1);
+        let error =
+            unmask("返回一个范围。", &masked.slots).expect_err("missing slots are rejected");
+        assert!(error.contains("is missing"), "{error}");
+    }
 }
