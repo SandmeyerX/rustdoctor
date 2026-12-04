@@ -5,3 +5,5 @@
 ryu/
 
 samples/
+__pycache__/
+*.pyc

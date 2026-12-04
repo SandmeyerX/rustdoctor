@@ -1,0 +1,557 @@
+{
+  "schema_version": 1,
+  "created": "2026-12-04",
+  "seed": 20261204,
+  "core_units": 30,
+  "challenge_units": 5,
+  "total_units": 35,
+  "source_units": "samples\\units\\tracing.jsonl",
+  "source_units_sha256": "0210c7440c68f82f82300dc9cc55f924fd03e47d9711db3fd4b3fcbffe4d49d8",
+  "baseline": "samples\\tr\\tracing.json",
+  "baseline_sha256": "858c5270a5eb434f7a8c8747a2d9586d8f1f6959e65e8d9b987d35479075e6f1",
+  "baseline_eval_report": "out\\eval_tracing_30b.json",
+  "reference_kind": "silver-30b",
+  "caveat": "The reference is Hy-MT3-30B-A3B model output, not human gold. chrF++ against it measures similarity/regression only and must not be reported as absolute translation quality.",
+  "challenge_note": "Challenge units are baseline status=ok units that fail the L0 gate. Their silver reference has reference_ok=false and chrF++ must skip them; they exist to keep the structural gate sensitive to known failure modes.",
+  "selection_rule": "Deterministic seeded greedy cover over Markdown features, then rustdoc kind coverage, then fill; core units are baseline status=ok and L0-passing, challenge units are baseline status=ok and L0-failing.",
+  "feature_counts": {
+    "code_block": 22,
+    "heading": 20,
+    "image": 7,
+    "inline_code": 29,
+    "link": 23,
+    "list": 12,
+    "long": 15,
+    "pure_text": 3,
+    "refdef": 22,
+    "short": 6,
+    "table": 1
+  },
+  "kind_counts": {
+    "assoc_const": 2,
+    "constant": 1,
+    "enum": 3,
+    "field": 1,
+    "function": 7,
+    "impl": 1,
+    "macro": 4,
+    "module": 5,
+    "proc_macro": 1,
+    "struct": 4,
+    "trait": 3,
+    "type_alias": 1,
+    "variant": 2
+  },
+  "units": [
+    {
+      "id": "81ef5981994beb5d",
+      "path": "once_cell",
+      "kind": "module",
+      "chars": 11385,
+      "reason": "table",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "table",
+        "heading",
+        "list",
+        "image",
+        "long"
+      ]
+    },
+    {
+      "id": "32686b21849eda05",
+      "path": "syn::parse::ParseBuffer<''a>::is_empty",
+      "kind": "function",
+      "chars": 1245,
+      "reason": "image",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "heading",
+        "image"
+      ]
+    },
+    {
+      "id": "c41f7436ce326853",
+      "path": "syn::parse_quote",
+      "kind": "macro",
+      "chars": 2242,
+      "reason": "image",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "image",
+        "long"
+      ]
+    },
+    {
+      "id": "0e059a68a5d25065",
+      "path": "syn::attr::Attribute",
+      "kind": "struct",
+      "chars": 4351,
+      "reason": "list",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "image",
+        "long"
+      ]
+    },
+    {
+      "id": "28f73bcd7520da9a",
+      "path": "tracing_core::subscriber::Subscriber",
+      "kind": "trait",
+      "chars": 3797,
+      "reason": "list",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "long"
+      ]
+    },
+    {
+      "id": "5ab268c35ca45623",
+      "path": "tracing_attributes::instrument",
+      "kind": "proc_macro",
+      "chars": 14238,
+      "reason": "list",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "long"
+      ]
+    },
+    {
+      "id": "a5bac0cc03281beb",
+      "path": "syn::attr::AttrStyle",
+      "kind": "enum",
+      "chars": 299,
+      "reason": "list",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "heading",
+        "list",
+        "image"
+      ]
+    },
+    {
+      "id": "811a813552d60021",
+      "path": "syn::parse",
+      "kind": "module",
+      "chars": 5424,
+      "reason": "long",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "image",
+        "long"
+      ]
+    },
+    {
+      "id": "1177889565cb2c9a",
+      "path": "tracing::span::Span::or_current",
+      "kind": "function",
+      "chars": 3324,
+      "reason": "long",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "long"
+      ]
+    },
+    {
+      "id": "50b727f8894d4891",
+      "path": "syn::lookahead::End",
+      "kind": "struct",
+      "chars": 3439,
+      "reason": "long",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "heading",
+        "list",
+        "image",
+        "long"
+      ]
+    },
+    {
+      "id": "56c09bc253f8af6c",
+      "path": "syn::custom_punctuation",
+      "kind": "macro",
+      "chars": 1996,
+      "reason": "long",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "long"
+      ]
+    },
+    {
+      "id": "15fef8ea16a45597",
+      "path": "syn::expr::Expr",
+      "kind": "enum",
+      "chars": 2007,
+      "reason": "long",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "heading",
+        "long"
+      ]
+    },
+    {
+      "id": "d4fcb50c87534a13",
+      "path": "syn::item::TraitItem::Const",
+      "kind": "variant",
+      "chars": 56,
+      "reason": "short",
+      "reference_ok": true,
+      "features": [
+        "short",
+        "pure_text"
+      ]
+    },
+    {
+      "id": "c897c3fe5002e0a4",
+      "path": "syn::data::Variant::fields",
+      "kind": "field",
+      "chars": 30,
+      "reason": "short",
+      "reference_ok": true,
+      "features": [
+        "short",
+        "pure_text"
+      ]
+    },
+    {
+      "id": "8811fe2d934a54e5",
+      "path": "impl Default for proc_macro2::TokenStream",
+      "kind": "impl",
+      "chars": 100,
+      "reason": "short",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "short"
+      ]
+    },
+    {
+      "id": "f7d696aac45e666c",
+      "path": "tracing_core::metadata::LevelFilter::DEBUG",
+      "kind": "assoc_const",
+      "chars": 58,
+      "reason": "short",
+      "reference_ok": true,
+      "features": [
+        "short",
+        "pure_text"
+      ]
+    },
+    {
+      "id": "0b019d387c5c2033",
+      "path": "tracing_core::field::Visit",
+      "kind": "trait",
+      "chars": 3347,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "long"
+      ]
+    },
+    {
+      "id": "e45315071f3b39c8",
+      "path": "syn::expr::Expr::PLACEHOLDER",
+      "kind": "assoc_const",
+      "chars": 406,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block"
+      ]
+    },
+    {
+      "id": "55d9cc3d4e78886c",
+      "path": "syn::pat::Pat::parse_single",
+      "kind": "function",
+      "chars": 756,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code"
+      ]
+    },
+    {
+      "id": "a6c51e881dea5b24",
+      "path": "once_cell::sync::Lazy",
+      "kind": "struct",
+      "chars": 668,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "heading"
+      ]
+    },
+    {
+      "id": "b5237997a99908e2",
+      "path": "syn::parse_macro_input",
+      "kind": "macro",
+      "chars": 2247,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "long"
+      ]
+    },
+    {
+      "id": "5e01d7ed01ca0ee1",
+      "path": "tracing_attributes",
+      "kind": "module",
+      "chars": 1678,
+      "reason": "code_block",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading"
+      ]
+    },
+    {
+      "id": "27104d5ae8b12fc8",
+      "path": "syn::parse::ParseStream",
+      "kind": "type_alias",
+      "chars": 207,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link"
+      ]
+    },
+    {
+      "id": "9315f669cdddfc59",
+      "path": "tracing::level_filters::STATIC_MAX_LEVEL",
+      "kind": "constant",
+      "chars": 439,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link"
+      ]
+    },
+    {
+      "id": "2b600ce9db8477e5",
+      "path": "syn::ty::Type",
+      "kind": "enum",
+      "chars": 161,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "refdef",
+        "link",
+        "heading"
+      ]
+    },
+    {
+      "id": "b9f8ed79fe2c51c0",
+      "path": "syn::spanned::Spanned",
+      "kind": "trait",
+      "chars": 329,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link"
+      ]
+    },
+    {
+      "id": "e4d7d7d7cdff795d",
+      "path": "tracing_core::span::Attributes::record",
+      "kind": "function",
+      "chars": 111,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link",
+        "short"
+      ]
+    },
+    {
+      "id": "ad4ea9f35be8af71",
+      "path": "tracing::debug_span",
+      "kind": "macro",
+      "chars": 651,
+      "reason": "refdef",
+      "reference_ok": true,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading"
+      ]
+    },
+    {
+      "id": "476f95fd3ca617e6",
+      "path": "proc_macro2::Delimiter::None",
+      "kind": "variant",
+      "chars": 893,
+      "reason": "link",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "link"
+      ]
+    },
+    {
+      "id": "15a51e4ce4206fb3",
+      "path": "syn::token::Final",
+      "kind": "struct",
+      "chars": 120,
+      "reason": "link",
+      "reference_ok": true,
+      "features": [
+        "inline_code",
+        "refdef",
+        "link",
+        "short"
+      ]
+    },
+    {
+      "id": "e8f8712d7eeb3cab",
+      "path": "syn::expr::Expr::parse_with_earlier_boundary_rule",
+      "kind": "function",
+      "chars": 1349,
+      "reason": "challenge:code_block",
+      "reference_ok": false,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "list"
+      ]
+    },
+    {
+      "id": "3de6700e837faa67",
+      "path": "tracing::span",
+      "kind": "module",
+      "chars": 12239,
+      "reason": "challenge:code_block",
+      "reference_ok": false,
+      "features": [
+        "code_block",
+        "inline_code",
+        "list",
+        "long"
+      ]
+    },
+    {
+      "id": "11962d7e2ff03be2",
+      "path": "tracing::span::Span::current",
+      "kind": "function",
+      "chars": 360,
+      "reason": "challenge:refdef",
+      "reference_ok": false,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link"
+      ]
+    },
+    {
+      "id": "f6bf5eada1c5605d",
+      "path": "tracing::span::Span::enter",
+      "kind": "function",
+      "chars": 5447,
+      "reason": "challenge:code_block",
+      "reference_ok": false,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "long"
+      ]
+    },
+    {
+      "id": "8a4af126dcf991b8",
+      "path": "tracing_core",
+      "kind": "module",
+      "chars": 4133,
+      "reason": "challenge:code_block",
+      "reference_ok": false,
+      "features": [
+        "code_block",
+        "inline_code",
+        "refdef",
+        "link",
+        "heading",
+        "list",
+        "long"
+      ]
+    }
+  ]
+}

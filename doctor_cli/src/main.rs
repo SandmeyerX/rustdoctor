@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use doctor_core::map::TranslationRecord;
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
-use doctor_core::{builtin_docs, extract, map, md, translate};
+use doctor_core::{bench, builtin_docs, extract, map, md, translate};
 use indicatif::{ProgressBar, ProgressStyle};
 
 fn main() -> ExitCode {
@@ -29,12 +29,19 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     };
     let args: Vec<String> = args.collect();
+    let mut exit = ExitCode::SUCCESS;
     let interrupted = match command.as_str() {
         "extract" => {
             cmd_extract(&args)?;
             false
         }
         "translate" => cmd_translate(&args)?,
+        "eval" => {
+            if !cmd_eval(&args)? {
+                exit = ExitCode::FAILURE;
+            }
+            false
+        }
         "map" => {
             cmd_map(&args)?;
             false
@@ -56,7 +63,7 @@ fn run() -> Result<ExitCode, String> {
     Ok(if interrupted {
         ExitCode::from(130)
     } else {
-        ExitCode::SUCCESS
+        exit
     })
 }
 
@@ -288,6 +295,41 @@ fn cmd_translate(args: &[String]) -> Result<bool, String> {
     Ok(false)
 }
 
+fn cmd_eval(args: &[String]) -> Result<bool, String> {
+    let options = Options::parse(args)?;
+    let translations_path = options.require("translations")?;
+    let records = map::read_translations(Path::new(&translations_path))?;
+    let report = bench::evaluate(&records, &translations_path);
+
+    if let Some(path) = options.get("out") {
+        bench::write_report(Path::new(path), &report)?;
+        println!("report -> {path}");
+    }
+    if let Some(path) = options.get("markdown") {
+        fs::write(path, bench::render_markdown(&report))
+            .map_err(|error| format!("{path}: {error}"))?;
+        println!("markdown -> {path}");
+    }
+
+    let summary = &report.summary;
+    println!(
+        "eval: {} units, {} passed ({:.1}%), {} failed ({} not ok)",
+        summary.units,
+        summary.passed,
+        summary.pass_rate * 100.0,
+        summary.failed,
+        summary.units - summary.ok
+    );
+    for (check, count) in &summary.error_counts {
+        println!("  error   {check}: {count}");
+    }
+    for (check, count) in &summary.warning_counts {
+        println!("  warning {check}: {count}");
+    }
+
+    Ok(summary.failed == 0)
+}
+
 fn cmd_map(args: &[String]) -> Result<(), String> {
     let options = Options::parse(args)?;
     let translations_path = options.require("translations")?;
@@ -443,6 +485,7 @@ fn print_usage() {
 Commands:\n\
   extract    (--json <rustdoc.json> | --json-dir <dir>) --out <units.jsonl> [--builtin-docs <core/src>]\n\
   translate  --units <units.jsonl> --out <translations.jsonl> [--backend mock|openai] [--existing <file>] [--limit N]\n\
+  eval       --translations <translations.jsonl> [--out <report.json>] [--markdown <report.md>]\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
