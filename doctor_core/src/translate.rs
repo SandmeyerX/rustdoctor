@@ -254,23 +254,17 @@ fn build_hy_mt2_prompt(unit: &Unit, masked_text: &str) -> String {
     }
 
     let user = format!(
-        "[Background Information]\n
-You are a professional technical translator working on Rust API documentation. \n
-API info:\n
-{context}\n\n
-
-[Strict Rules]\n
-1. Translate natural-language prose only.\n
-2. You MUST retain every placeholder such as ⟦RD0⟧ exactly as written. Strictly do not omit, escape, or alter these symbols in any way, and pay close attention to their placement and order.\n
-3. Do not translate Rust identifiers, type names, function names, crate names, URLs, or code. More generally, NEVER translate or alter any code tags, keys, properties, or code-adjacent syntax.\n
-4. Preserve headings, lists, tables, block quotes, emphasis markers, and blank lines. Translate ONLY the visible, user-facing text content; do not translate structural or syntactic elements.\n
-5. Output only the translated Markdown. Do not add explanations.\n\n
-
-Translate the user's Markdown from English into Simplified Chinese. 
-Preserve all Markdown syntax and placeholders exactly. Output only the translated Markdown.\n\n
-
-[Source Text]\n
-{masked_text}"
+        "[Background Information]\n{context}\n\n\
+         Please accurately translate the following Markdown documentation into Simplified Chinese, \
+         taking the background information into consideration.\n\n\
+         The text contains opaque placeholders such as ⟦RD0⟧. They stand for code, links, \
+         code blocks, or link reference definitions. Keep every placeholder exactly as written, \
+         in the same order, and exactly as many times as it appears in the source. Never omit, \
+         translate, escape, or move a placeholder, including placeholders that stand alone at \
+         the end of the document. Do not translate Rust identifiers, URLs, or code. Preserve the \
+         Markdown structure. Only output the translated Markdown without any additional \
+         explanation.\n\n\
+         [Source Text]\n{masked_text}"
     );
 
     user
