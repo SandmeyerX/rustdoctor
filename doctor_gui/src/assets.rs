@@ -6,7 +6,7 @@ use gpui_kit::{
     assets::{Assets as ComponentAssets, icon_assets},
 };
 
-icon_assets!(ExtraIcons, [Scissors, Languages]);
+icon_assets!(ExtraIcons, [Scissors, Languages, Map, FolderOpen, Square]);
 
 pub struct AppAssets;
 

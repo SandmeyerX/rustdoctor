@@ -1,15 +1,18 @@
 mod assets;
+mod extract_view;
+mod jobs;
+mod map_view;
+mod translate_view;
+mod widgets;
 
 use gpui_kit::{
-    Bounds, Size, Window, WindowBounds, WindowOptions,
-    assets::IconName,
-    base::{h_flex, v_flex},
-    component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton},
-    prelude::*,
-    px,  
+    AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render, Size, Styled as _, Window, WindowBounds, WindowOptions, assets::IconName, base::{h_flex, v_flex}, component::{scroll::ScrollableElement, sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton}}, px,
 };
 
 use crate::assets::AppAssets;
+use crate::extract_view::ExtractView;
+use crate::map_view::MapView;
+use crate::translate_view::TranslateView;
 
 #[derive(Default)]
 enum View {
@@ -19,10 +22,12 @@ enum View {
     Map,
 }
 
-#[derive(Default)]
 struct RustDoctor {
     current_view: View,
     collapsed: bool,
+    extract: Option<Entity<ExtractView>>,
+    translate: Option<Entity<TranslateView>>,
+    map: Option<Entity<MapView>>,
 }
 
 impl RustDoctor {
@@ -57,15 +62,46 @@ impl RustDoctor {
                                 this.current_view = View::Translate;
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        SidebarMenuItem::new("Map")
+                            .active(matches!(self.current_view, View::Map))
+                            .icon(IconName::Map)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.current_view = View::Map;
+                                cx.notify();
+                            })),
                     ),
             )
     }
 
     fn render_view(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.current_view {
-            View::Extract => "extract view",
-            View::Translate => "translate view",
-            View::Map => "map view",
+            View::Extract => {
+                let panel =
+                    self.extract
+                        .get_or_insert_with(|| cx.new(|cx| ExtractView::new(win, cx)));
+                v_flex()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(panel.clone())
+            }
+            View::Translate => {
+                let panel = self.translate.get_or_insert_with(|| {
+                    cx.new(|cx| TranslateView::new(win, cx))
+                });
+                v_flex()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(panel.clone())
+            }
+            View::Map => {
+                let panel = self.map.get_or_insert_with(|| cx.new(|cx| MapView::new(win, cx)));
+                v_flex()
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(panel.clone())
+            }
         }
     }
 }
@@ -75,7 +111,7 @@ impl Render for RustDoctor {
         h_flex()
             .size_full()
             .child(self.render_sidebar(win, cx))
-            .child(v_flex().child(self.render_view(win, cx)))
+            .child(self.render_view(win, cx))
     }
 }
 
@@ -88,14 +124,22 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 Size {
-                    width: px(800.),
-                    height: px(600.),
+                    width: px(900.),
+                    height: px(640.),
                 },
                 app,
             ))),
             ..Default::default()
         };
-        app.open_window(win_opt, |win, app| app.new(|ctx| RustDoctor::default()))
-            .unwrap();
+        app.open_window(win_opt, |_win, app| {
+            app.new(|_ctx| RustDoctor {
+                current_view: View::default(),
+                collapsed: false,
+                extract: None,
+                translate: None,
+                map: None,
+            })
+        })
+        .unwrap();
     });
 }
