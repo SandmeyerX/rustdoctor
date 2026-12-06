@@ -6,7 +6,15 @@ mod translate_view;
 mod widgets;
 
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render, Size, Styled as _, Window, WindowBounds, WindowOptions, assets::IconName, base::{h_flex, v_flex}, component::{scroll::ScrollableElement, sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton}}, px,
+    AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render, Size,
+    Styled as _, Window, WindowBounds, WindowOptions,
+    assets::IconName,
+    base::{h_flex, v_flex},
+    component::{
+        scroll::ScrollableElement,
+        sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton},
+    },
+    px,
 };
 
 use crate::assets::AppAssets;
@@ -78,25 +86,27 @@ impl RustDoctor {
     fn render_view(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.current_view {
             View::Extract => {
-                let panel =
-                    self.extract
-                        .get_or_insert_with(|| cx.new(|cx| ExtractView::new(win, cx)));
+                let panel = self
+                    .extract
+                    .get_or_insert_with(|| cx.new(|cx| ExtractView::new(win, cx)));
                 v_flex()
                     .size_full()
                     .overflow_y_scrollbar()
                     .child(panel.clone())
             }
             View::Translate => {
-                let panel = self.translate.get_or_insert_with(|| {
-                    cx.new(|cx| TranslateView::new(win, cx))
-                });
+                let panel = self
+                    .translate
+                    .get_or_insert_with(|| cx.new(|cx| TranslateView::new(win, cx)));
                 v_flex()
                     .size_full()
                     .overflow_y_scrollbar()
                     .child(panel.clone())
             }
             View::Map => {
-                let panel = self.map.get_or_insert_with(|| cx.new(|cx| MapView::new(win, cx)));
+                let panel = self
+                    .map
+                    .get_or_insert_with(|| cx.new(|cx| MapView::new(win, cx)));
                 v_flex()
                     .size_full()
                     .overflow_y_scrollbar()
@@ -217,9 +227,7 @@ mod tests {
     /// so the switch is driven through `current_view` and verified by what the
     /// window actually renders afterwards.
     #[gpui_kit::test]
-    fn root_renders_extract_by_default_and_switches_panels(
-        mut cx: &mut TestAppContext,
-    ) {
+    fn root_renders_extract_by_default_and_switches_panels(mut cx: &mut TestAppContext) {
         let (handle, root) = open_root(&mut cx, |_window, cx| {
             cx.new(|_cx| RustDoctor {
                 current_view: View::default(),

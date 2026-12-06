@@ -8,15 +8,18 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use gpui_kit::{
-    AppContext as _, Context, Empty, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Task, Window, div,
-};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::v_flex;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants}, collapsible::Collapsible, input::InputState,
-    progress::Progress, radio::RadioGroup,
+    button::{Button, ButtonVariants},
+    collapsible::Collapsible,
+    input::InputState,
+    progress::Progress,
+    radio::RadioGroup,
+};
+use gpui_kit::{
+    AppContext as _, Context, Empty, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    Task, Window, div,
 };
 
 use crate::jobs::{
@@ -106,12 +109,14 @@ impl TranslateView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let units_input = cx.new(|cx| InputState::new(window, cx).placeholder("units.jsonl"));
         let out_input = cx.new(|cx| InputState::new(window, cx).placeholder("translations.jsonl"));
-        let existing_input = cx.new(|cx| InputState::new(window, cx).placeholder("旧 translations.jsonl（可选）"));
+        let existing_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("旧 translations.jsonl（可选）"));
         let limit_input = cx.new(|cx| InputState::new(window, cx).placeholder("不限（--limit N）"));
         let prefix_input = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_PREFIX));
         let endpoint_input = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_ENDPOINT));
         let model_input = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_MODEL));
-        let api_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空回落 OPENAI_API_KEY"));
+        let api_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空回落 OPENAI_API_KEY"));
         let temperature_input = cx.new(|cx| InputState::new(window, cx).placeholder("0.2"));
         let max_tokens_input = cx.new(|cx| InputState::new(window, cx).placeholder("4096"));
         let max_chars_input = cx.new(|cx| InputState::new(window, cx).placeholder("6000"));
@@ -251,7 +256,11 @@ impl TranslateView {
                 }
                 let (written, total, current_path) = {
                     let snapshot = poll_snapshot.lock().unwrap();
-                    (snapshot.written, snapshot.total, snapshot.current_path.clone())
+                    (
+                        snapshot.written,
+                        snapshot.total,
+                        snapshot.current_path.clone(),
+                    )
                 };
                 this.update(cx, |panel, _| {
                     panel.written = written;
@@ -425,9 +434,7 @@ mod tests {
     use super::*;
     use crate::test_support::open_root;
 
-    fn build_panel(
-        cx: &mut TestAppContext,
-    ) -> (gpui_kit::AnyWindowHandle, Entity<TranslateView>) {
+    fn build_panel(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<TranslateView>) {
         open_root(cx, |window, cx| cx.new(|cx| TranslateView::new(window, cx)))
     }
 

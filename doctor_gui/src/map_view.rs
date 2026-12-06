@@ -4,12 +4,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::{AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::v_flex;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants}, input::InputState,
+    button::{Button, ButtonVariants},
+    input::InputState,
+};
+use gpui_kit::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
+    Window, div,
 };
 
 use crate::jobs::{MapParams, MapRow, run_map};
@@ -41,7 +45,8 @@ impl MapView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let translations_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("translations.jsonl"));
-        let out_input = cx.new(|cx| InputState::new(window, cx).placeholder("translations.map.json"));
+        let out_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("translations.map.json"));
         Self {
             translations_input,
             out_input,
@@ -180,7 +185,11 @@ impl MapView {
 
         if !self.preview.is_empty() {
             let preview_count = self.preview.len();
-            body = body.child(div().text_sm().child(format!("预览（前 {preview_count} 条）")));
+            body = body.child(
+                div()
+                    .text_sm()
+                    .child(format!("预览（前 {preview_count} 条）")),
+            );
             body = body.child(
                 v_flex()
                     .gap_1()
@@ -220,7 +229,11 @@ mod tests {
         let translations = dir.path().join("translations.jsonl");
         crate::test_support::write_translations_jsonl(
             &translations,
-            &[("s1", "t1", "ok"), ("s2", "t2", "ok"), ("s3", "t3", "error")],
+            &[
+                ("s1", "t1", "ok"),
+                ("s2", "t2", "ok"),
+                ("s3", "t3", "error"),
+            ],
         );
         let out = dir.path().join("map.json");
         let out_string = out.display().to_string();

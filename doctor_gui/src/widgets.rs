@@ -1,13 +1,15 @@
 //! Shared UI helpers for the doctor panels.
 
-use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, div, px,
-};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::h_flex;
 use gpui_kit::component::{
-    ActiveTheme as _, alert::{Alert, AlertVariant}, button::{Button, ButtonVariants},
+    ActiveTheme as _,
+    alert::{Alert, AlertVariant},
+    button::{Button, ButtonVariants},
     input::{Input, InputState},
+};
+use gpui_kit::{
+    App, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, div, px,
 };
 use rfd::FileDialog;
 

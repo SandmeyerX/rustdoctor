@@ -4,14 +4,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
-    Window, div,
-};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::v_flex;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants}, input::InputState, radio::RadioGroup,
+    button::{Button, ButtonVariants},
+    input::InputState,
+    radio::RadioGroup,
+};
+use gpui_kit::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
+    Window, div,
 };
 
 use crate::jobs::{ExtractParams, run_extract};
@@ -190,7 +192,10 @@ impl ExtractView {
                 true,
                 cx,
             ))
-            .child(hint("keyword_docs.rs / attribute_docs.rs 所在目录，可留空", cx));
+            .child(hint(
+                "keyword_docs.rs / attribute_docs.rs 所在目录，可留空",
+                cx,
+            ));
 
         if self.running {
             body = body.child(div().text_sm().child("提取中…"));
@@ -235,9 +240,7 @@ mod tests {
 
     /// Opens the panel in a headless window; the inputs carry no element ids,
     /// so form fields are filled through the entities directly.
-    fn build_panel(
-        cx: &mut TestAppContext,
-    ) -> (gpui_kit::AnyWindowHandle, Entity<ExtractView>) {
+    fn build_panel(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ExtractView>) {
         open_root(cx, |window, cx| cx.new(|cx| ExtractView::new(window, cx)))
     }
 
@@ -259,9 +262,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn extract_full_flow_runs_worker_and_delivers_result(
-        mut cx: &mut TestAppContext,
-    ) {
+    async fn extract_full_flow_runs_worker_and_delivers_result(mut cx: &mut TestAppContext) {
         let dir = tempfile::TempDir::new().unwrap();
         let json = dir.path().join("ryu.json");
         fs::write(&json, RYU_JSON).unwrap();
@@ -294,9 +295,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn extract_start_without_source_reports_cli_style_error(
-        mut cx: &mut TestAppContext,
-    ) {
+    fn extract_start_without_source_reports_cli_style_error(mut cx: &mut TestAppContext) {
         let (handle, view) = build_panel(&mut cx);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);

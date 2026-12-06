@@ -106,7 +106,11 @@ pub fn run_extract(params: &ExtractParams) -> Result<Vec<String>, String> {
     };
 
     let mut builtin = 0;
-    if let Some(dir) = params.builtin_docs.as_deref().filter(|d| !d.trim().is_empty()) {
+    if let Some(dir) = params
+        .builtin_docs
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+    {
         let extra = builtin_docs::extract(Path::new(dir))?;
         builtin = extra.len();
         merge_units(&mut units, extra);
@@ -232,7 +236,9 @@ pub fn run_translate(
     let mut existing = load_reusable(params.existing.as_deref())?;
     let translator = build_translator(params)?;
 
-    let total = params.limit.map_or(units.len(), |limit| limit.min(units.len()));
+    let total = params
+        .limit
+        .map_or(units.len(), |limit| limit.min(units.len()));
 
     let mut output = TranslationsWriter::create(Path::new(&params.out))?;
     let mut reused = 0;
@@ -257,7 +263,11 @@ pub fn run_translate(
                 status: "ok".to_string(),
             }
         } else {
-            match doctor_core::translate::translate_unit(translator.as_ref(), unit, params.max_chars) {
+            match doctor_core::translate::translate_unit(
+                translator.as_ref(),
+                unit,
+                params.max_chars,
+            ) {
                 Ok(translation) => {
                     translated += 1;
                     existing.insert(unit.source.clone(), translation.clone());
@@ -410,11 +420,7 @@ mod tests {
     }
 
     /// Writes a translations.jsonl; rows are (source, translation, status).
-    fn write_translations_jsonl(
-        dir: &TempDir,
-        name: &str,
-        rows: &[(&str, &str, &str)],
-    ) -> String {
+    fn write_translations_jsonl(dir: &TempDir, name: &str, rows: &[(&str, &str, &str)]) -> String {
         let path = dir.path().join(name);
         let mut file = fs::File::create(&path).unwrap();
         for (index, (source, translation, status)) in rows.iter().enumerate() {
@@ -559,7 +565,11 @@ mod tests {
         let path = write_translations_jsonl(
             &dir,
             "existing.jsonl",
-            &[("s1", "t1", "ok"), ("s2", "t2", "error"), ("s3", "t3", "ok")],
+            &[
+                ("s1", "t1", "ok"),
+                ("s2", "t2", "error"),
+                ("s3", "t3", "ok"),
+            ],
         );
         let map = load_reusable(Some(&path)).unwrap();
         assert_eq!(map.len(), 2);
