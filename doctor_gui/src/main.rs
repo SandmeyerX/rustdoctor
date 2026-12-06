@@ -143,3 +143,114 @@ fn main() {
         .unwrap();
     });
 }
+
+/// Headless test helpers shared by the panel `#[cfg(test)]` modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::io::Write as _;
+    use std::path::Path;
+
+    use gpui_kit::{
+        AnyWindowHandle, App, Bounds, Entity, Render, TestAppContext, Window, WindowBounds,
+        WindowOptions,
+    };
+
+    /// Opens a headless window whose root view is built by `build`, mirroring
+    /// the official gpui-kit test fixtures. Returns the window handle and the
+    /// root entity so tests can drive and inspect it directly.
+    pub fn open_root<V, F>(cx: &mut TestAppContext, build: F) -> (AnyWindowHandle, Entity<V>)
+    where
+        V: Render + 'static,
+        F: FnOnce(&mut Window, &mut App) -> Entity<V>,
+    {
+        cx.update(gpui_kit::init);
+        cx.update(|app| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::maximized(None, app))),
+                    ..Default::default()
+                },
+                app,
+                build,
+            )
+            .expect("open test window")
+        })
+    }
+
+    /// Writes a minimal units.jsonl; only the non-optional `Unit` fields are
+    /// emitted (`span` and `crate_version` deserialize to `None`).
+    pub fn write_units_jsonl(path: &Path, sources: &[(&str, &str)]) {
+        let mut file = fs::File::create(path).unwrap();
+        for (id, source) in sources {
+            writeln!(
+                file,
+                r#"{{"id":"{id}","path":"crate::{id}","kind":"function","signature":"","source":"{source}","crate_name":"fixture"}}"#
+            )
+            .unwrap();
+        }
+    }
+
+    /// Writes a translations.jsonl; rows are (source, translation, status).
+    pub fn write_translations_jsonl(path: &Path, rows: &[(&str, &str, &str)]) {
+        let mut file = fs::File::create(path).unwrap();
+        for (index, (source, translation, status)) in rows.iter().enumerate() {
+            writeln!(
+                file,
+                r#"{{"id":"t{index}","path":"crate::t{index}","kind":"function","source":"{source}","translation":"{translation}","status":"{status}"}}"#
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
+
+    use super::*;
+    use crate::test_support::open_root;
+
+    /// The root entity wires the sidebar to lazily created panels. Sidebar
+    /// items all render under the shared id "sidebar-item" (gpui-component),
+    /// so the switch is driven through `current_view` and verified by what the
+    /// window actually renders afterwards.
+    #[gpui_kit::test]
+    fn root_renders_extract_by_default_and_switches_panels(
+        mut cx: &mut TestAppContext,
+    ) {
+        let (handle, root) = open_root(&mut cx, |_window, cx| {
+            cx.new(|_cx| RustDoctor {
+                current_view: View::default(),
+                collapsed: false,
+                extract: None,
+                translate: None,
+                map: None,
+            })
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("extract-start").is_some());
+            assert!(window.try_find("translate-start").is_none());
+            assert!(window.try_find("map-start").is_none());
+        })
+        .unwrap();
+        assert!(cx.read(|cx| root.read(cx).extract.is_some()));
+        assert!(cx.read(|cx| root.read(cx).translate.is_none()));
+
+        cx.update_window(handle, |_, window, cx| {
+            root.update(cx, |this, cx| {
+                this.current_view = View::Translate;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("translate-start").is_some());
+            assert!(window.try_find("extract-start").is_none());
+        })
+        .unwrap();
+        assert!(cx.read(|cx| root.read(cx).translate.is_some()));
+        assert!(cx.read(|cx| root.read(cx).map.is_none()));
+    }
+}

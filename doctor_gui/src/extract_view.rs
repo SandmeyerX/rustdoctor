@@ -218,3 +218,106 @@ impl Render for ExtractView {
         self.render_body(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+
+    use super::*;
+    use crate::test_support::open_root;
+
+    /// Real rustdoc JSON fixture, tracked at the repository root.
+    const RYU_JSON: &[u8] = include_bytes!("../../samples/ryu.json");
+
+    /// Opens the panel in a headless window; the inputs carry no element ids,
+    /// so form fields are filled through the entities directly.
+    fn build_panel(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<ExtractView>) {
+        open_root(cx, |window, cx| cx.new(|cx| ExtractView::new(window, cx)))
+    }
+
+    fn fill(
+        view: &Entity<ExtractView>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        json: &str,
+        out: &str,
+    ) {
+        view.update(cx, |panel, cx| {
+            panel.json_input.update(cx, |state, cx| {
+                state.set_value(json.to_string(), window, cx);
+            });
+            panel.out_input.update(cx, |state, cx| {
+                state.set_value(out.to_string(), window, cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn extract_full_flow_runs_worker_and_delivers_result(
+        mut cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let json = dir.path().join("ryu.json");
+        fs::write(&json, RYU_JSON).unwrap();
+        let out = dir.path().join("units.jsonl");
+        let out_string = out.display().to_string();
+
+        let (handle, view) = build_panel(&mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            fill(&view, window, cx, &json.display().to_string(), &out_string);
+            window.render_frame(cx);
+            window.click("extract-start", cx);
+        })
+        .unwrap();
+
+        // The worker runs on a real thread; the polling task delivers its
+        // result through the test clock.
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            let view = view.read(cx);
+            !view.running && (view.error.is_some() || !view.lines.is_empty())
+        })
+        .await;
+
+        let error = cx.read(|cx| view.read(cx).error.clone());
+        assert!(error.is_none(), "worker failed: {error:?}");
+        let lines = cx.read(|cx| view.read(cx).lines.clone());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("extracted "), "got {:?}", lines[0]);
+        assert!(lines[0].ends_with(&out_string));
+        assert!(!fs::read(&out).unwrap().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn extract_start_without_source_reports_cli_style_error(
+        mut cx: &mut TestAppContext,
+    ) {
+        let (handle, view) = build_panel(&mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("extract-start", cx);
+        })
+        .unwrap();
+
+        let error = cx.read(|cx| view.read(cx).error.clone());
+        assert_eq!(error.as_deref(), Some("missing --json or --json-dir"));
+    }
+
+    #[gpui_kit::test]
+    fn extract_browse_buttons_are_rendered(mut cx: &mut TestAppContext) {
+        let (handle, _view) = build_panel(&mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // Existence only: clicking would open a blocking rfd dialog.
+            assert!(window.try_find("extract-json-browse").is_some());
+            assert!(window.try_find("extract-out-browse").is_some());
+            assert!(window.try_find("extract-builtin-browse").is_some());
+        })
+        .unwrap();
+    }
+}

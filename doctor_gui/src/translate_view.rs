@@ -414,3 +414,100 @@ impl Render for TranslateView {
         self.render_body(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+
+    use super::*;
+    use crate::test_support::open_root;
+
+    fn build_panel(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<TranslateView>) {
+        open_root(cx, |window, cx| cx.new(|cx| TranslateView::new(window, cx)))
+    }
+
+    /// Fill the two required fields (units + out); backend defaults to mock.
+    fn fill(
+        view: &Entity<TranslateView>,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        units: &str,
+        out: &str,
+    ) {
+        view.update(cx, |panel, cx| {
+            panel.units_input.update(cx, |state, cx| {
+                state.set_value(units.to_string(), window, cx);
+            });
+            panel.out_input.update(cx, |state, cx| {
+                state.set_value(out.to_string(), window, cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn translate_mock_backend_full_flow(mut cx: &mut TestAppContext) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let units = dir.path().join("units.jsonl");
+        crate::test_support::write_units_jsonl(
+            &units,
+            &[
+                ("u1", "This is sample doc one."),
+                ("u2", "This is sample doc two."),
+                ("u3", "This is sample doc three."),
+            ],
+        );
+        let out = dir.path().join("translations.jsonl");
+        let out_string = out.display().to_string();
+
+        let (handle, view) = build_panel(&mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            fill(&view, window, cx, &units.display().to_string(), &out_string);
+            window.render_frame(cx);
+            window.click("translate-start", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            let view = view.read(cx);
+            !view.running && (view.error.is_some() || view.message.is_some())
+        })
+        .await;
+
+        let error = cx.read(|cx| view.read(cx).error.clone());
+        assert!(error.is_none(), "worker failed: {error:?}");
+        let message = cx.read(|cx| view.read(cx).message.clone());
+        assert_eq!(
+            message.as_deref(),
+            Some(format!("translated 3, reused 0, failed 0 -> {out_string}").as_str())
+        );
+
+        let records = doctor_core::map::read_translations(std::path::Path::new(&out)).unwrap();
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|record| record.status == "ok"));
+    }
+
+    #[gpui_kit::test]
+    fn translate_advanced_toggle_flips_state(mut cx: &mut TestAppContext) {
+        let (handle, view) = build_panel(&mut cx);
+        assert!(!cx.read(|cx| view.read(cx).advanced_open));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("translate-advanced", cx);
+        })
+        .unwrap();
+        assert!(cx.read(|cx| view.read(cx).advanced_open));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("translate-advanced", cx);
+        })
+        .unwrap();
+        assert!(!cx.read(|cx| view.read(cx).advanced_open));
+    }
+}

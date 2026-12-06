@@ -199,3 +199,64 @@ impl Render for MapView {
         self.render_body(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+
+    use super::*;
+    use crate::test_support::open_root;
+
+    fn build_panel(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<MapView>) {
+        open_root(cx, |window, cx| cx.new(|cx| MapView::new(window, cx)))
+    }
+
+    #[gpui_kit::test]
+    async fn map_full_flow_previews_entries(mut cx: &mut TestAppContext) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let translations = dir.path().join("translations.jsonl");
+        crate::test_support::write_translations_jsonl(
+            &translations,
+            &[("s1", "t1", "ok"), ("s2", "t2", "ok"), ("s3", "t3", "error")],
+        );
+        let out = dir.path().join("map.json");
+        let out_string = out.display().to_string();
+
+        let (handle, view) = build_panel(&mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |panel, cx| {
+                panel.translations_input.update(cx, |state, cx| {
+                    state.set_value(translations.display().to_string(), window, cx);
+                });
+                panel.out_input.update(cx, |state, cx| {
+                    state.set_value(out_string.clone(), window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("map-start", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(handle, Duration::from_secs(5), |_, cx| {
+            let view = view.read(cx);
+            !view.running && (view.error.is_some() || view.message.is_some())
+        })
+        .await;
+
+        let error = cx.read(|cx| view.read(cx).error.clone());
+        assert!(error.is_none(), "worker failed: {error:?}");
+        let message = cx.read(|cx| view.read(cx).message.clone());
+        assert_eq!(
+            message.as_deref(),
+            Some(format!("wrote 2 entries -> {out_string}").as_str())
+        );
+
+        let preview = cx.read(|cx| view.read(cx).preview.clone());
+        assert_eq!(preview.len(), 3);
+        assert_eq!(preview[0].source, "s1");
+        assert_eq!(preview[0].status, "ok");
+    }
+}

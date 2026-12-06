@@ -155,7 +155,7 @@ pub struct TranslateParams {
     pub limit: Option<usize>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct TranslateOutcome {
     /// CLI summary line: "translated T, reused R, failed F -> out" or the
     /// interrupted variant.
@@ -334,7 +334,7 @@ pub struct MapParams {
     pub preview_limit: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MapRow {
     pub status: String,
     pub path: String,
@@ -342,6 +342,7 @@ pub struct MapRow {
     pub translation: String,
 }
 
+#[derive(Debug)]
 pub struct MapOutcome {
     /// CLI summary line "wrote N entries -> out".
     pub message: String,
@@ -372,4 +373,428 @@ pub fn run_map(params: &MapParams) -> Result<MapOutcome, String> {
         message: format!("wrote {count} entries -> {}", params.out),
         preview,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use tempfile::TempDir;
+
+    /// Real rustdoc JSON fixture, tracked at the repository root.
+    const RYU_JSON: &[u8] = include_bytes!("../../samples/ryu.json");
+
+    fn write_bytes(dir: &TempDir, name: &str, bytes: &[u8]) -> String {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path.display().to_string()
+    }
+
+    fn temp_path(dir: &TempDir, name: &str) -> String {
+        dir.path().join(name).display().to_string()
+    }
+
+    /// Writes a minimal units.jsonl; only the non-optional `Unit` fields are
+    /// emitted (`span` and `crate_version` deserialize to `None`).
+    fn write_units_jsonl(dir: &TempDir, name: &str, sources: &[(&str, &str)]) -> String {
+        let path = dir.path().join(name);
+        let mut file = fs::File::create(&path).unwrap();
+        for (id, source) in sources {
+            writeln!(
+                file,
+                r#"{{"id":"{id}","path":"crate::{id}","kind":"function","signature":"","source":"{source}","crate_name":"fixture"}}"#
+            )
+            .unwrap();
+        }
+        path.display().to_string()
+    }
+
+    /// Writes a translations.jsonl; rows are (source, translation, status).
+    fn write_translations_jsonl(
+        dir: &TempDir,
+        name: &str,
+        rows: &[(&str, &str, &str)],
+    ) -> String {
+        let path = dir.path().join(name);
+        let mut file = fs::File::create(&path).unwrap();
+        for (index, (source, translation, status)) in rows.iter().enumerate() {
+            writeln!(
+                file,
+                r#"{{"id":"t{index}","path":"crate::t{index}","kind":"function","source":"{source}","translation":"{translation}","status":"{status}"}}"#
+            )
+            .unwrap();
+        }
+        path.display().to_string()
+    }
+
+    fn translate_params(units: &str, out: &str) -> TranslateParams {
+        TranslateParams {
+            units: units.to_string(),
+            out: out.to_string(),
+            backend: "mock".to_string(),
+            prefix: DEFAULT_PREFIX.to_string(),
+            ..Default::default()
+        }
+    }
+
+    // -- extract -------------------------------------------------------------
+
+    #[test]
+    fn extract_writes_units_from_json_file() {
+        let dir = TempDir::new().unwrap();
+        let json = write_bytes(&dir, "ryu.json", RYU_JSON);
+        let out = temp_path(&dir, "units.jsonl");
+        let lines = run_extract(&ExtractParams {
+            json: Some(json),
+            out: out.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("extracted "), "got {:?}", lines[0]);
+        assert!(lines[0].ends_with(&out));
+
+        let units = read_units(Path::new(&out)).unwrap();
+        assert!(!units.is_empty());
+    }
+
+    #[test]
+    fn extract_is_deterministic() {
+        let dir = TempDir::new().unwrap();
+        let json = write_bytes(&dir, "ryu.json", RYU_JSON);
+        let ids = |out: &str| -> Vec<String> {
+            run_extract(&ExtractParams {
+                json: Some(json.clone()),
+                out: out.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            read_units(Path::new(out))
+                .unwrap()
+                .into_iter()
+                .map(|unit| unit.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(&temp_path(&dir, "a.jsonl")),
+            ids(&temp_path(&dir, "b.jsonl"))
+        );
+    }
+
+    #[test]
+    fn extract_dir_deduplicates_by_id() {
+        let dir = TempDir::new().unwrap();
+        write_bytes(&dir, "a.json", RYU_JSON);
+        write_bytes(&dir, "b.json", RYU_JSON);
+
+        let single_out = temp_path(&dir, "single.jsonl");
+        run_extract(&ExtractParams {
+            json: Some(dir.path().join("a.json").display().to_string()),
+            out: single_out.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let single_count = read_units(Path::new(&single_out)).unwrap().len();
+
+        let merged_out = temp_path(&dir, "merged.jsonl");
+        let lines = run_extract(&ExtractParams {
+            json_dir: Some(dir.path().display().to_string()),
+            out: merged_out.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            lines[0],
+            format!("merged 2 JSON files, {single_count} unique units")
+        );
+        assert_eq!(
+            read_units(Path::new(&merged_out)).unwrap().len(),
+            single_count
+        );
+    }
+
+    #[test]
+    fn extract_validates_required_inputs() {
+        let dir = TempDir::new().unwrap();
+        let out = temp_path(&dir, "units.jsonl");
+
+        let error = run_extract(&ExtractParams {
+            out: out.clone(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(error, "missing --json or --json-dir");
+
+        let error = run_extract(&ExtractParams {
+            json: Some("x.json".into()),
+            json_dir: Some(dir.path().display().to_string()),
+            out: out.clone(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(error, "use either --json or --json-dir");
+
+        let error = run_extract(&ExtractParams {
+            json: Some("x.json".into()),
+            out: "   ".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(error, "missing --out");
+
+        let error = run_extract(&ExtractParams {
+            json: Some("no/such/file.json".into()),
+            out,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.contains("no/such/file.json"), "got {error}");
+    }
+
+    // -- translate -----------------------------------------------------------
+
+    #[test]
+    fn load_reusable_only_takes_ok_records() {
+        let dir = TempDir::new().unwrap();
+        let path = write_translations_jsonl(
+            &dir,
+            "existing.jsonl",
+            &[("s1", "t1", "ok"), ("s2", "t2", "error"), ("s3", "t3", "ok")],
+        );
+        let map = load_reusable(Some(&path)).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("s1").map(String::as_str), Some("t1"));
+        assert_eq!(map.get("s3").map(String::as_str), Some("t3"));
+        assert!(!map.contains_key("s2"));
+
+        assert!(load_reusable(None).unwrap().is_empty());
+        assert!(load_reusable(Some("   ")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_translator_selects_backend() {
+        // `Box<dyn Translator>` is not `Debug`, so use `err()` rather than
+        // `unwrap_err()`.
+        let error = build_translator(&TranslateParams {
+            backend: "nope".into(),
+            ..Default::default()
+        })
+        .err()
+        .expect("unknown backend must fail");
+        assert_eq!(error, "unknown backend: nope");
+
+        // Construction never touches the network.
+        for backend in ["mock", "openai", "hy2-mt"] {
+            build_translator(&TranslateParams {
+                backend: backend.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn translate_mock_writes_ok_records() {
+        let dir = TempDir::new().unwrap();
+        let units = write_units_jsonl(
+            &dir,
+            "units.jsonl",
+            &[
+                ("u1", "This is sample doc one."),
+                ("u2", "This is sample doc two."),
+                ("u3", "This is sample doc three."),
+            ],
+        );
+        let out = temp_path(&dir, "out.jsonl");
+        let params = translate_params(&units, &out);
+
+        let cancel = AtomicBool::new(false);
+        let outcome = run_translate(&params, &mut |_, _, _| {}, &cancel).unwrap();
+        assert_eq!(
+            outcome.message,
+            format!("translated 3, reused 0, failed 0 -> {out}")
+        );
+        assert!(!outcome.interrupted);
+
+        let records = read_translations(Path::new(&out)).unwrap();
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|record| record.status == "ok"));
+        // MockTranslator prefixes every translatable line.
+        assert!(
+            records
+                .iter()
+                .all(|record| record.translation.starts_with(DEFAULT_PREFIX))
+        );
+    }
+
+    #[test]
+    fn translate_respects_limit() {
+        let dir = TempDir::new().unwrap();
+        let units = write_units_jsonl(
+            &dir,
+            "units.jsonl",
+            &[("u1", "doc one."), ("u2", "doc two."), ("u3", "doc three.")],
+        );
+        let out = temp_path(&dir, "out.jsonl");
+        let params = TranslateParams {
+            limit: Some(2),
+            ..translate_params(&units, &out)
+        };
+
+        let cancel = AtomicBool::new(false);
+        let outcome = run_translate(&params, &mut |_, _, _| {}, &cancel).unwrap();
+        assert_eq!(
+            outcome.message,
+            format!("translated 2, reused 0, failed 0 -> {out}")
+        );
+        assert_eq!(read_translations(Path::new(&out)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn translate_reuses_existing_ok_records() {
+        let dir = TempDir::new().unwrap();
+        let units = write_units_jsonl(
+            &dir,
+            "units.jsonl",
+            &[("u1", "doc one."), ("u2", "doc two.")],
+        );
+        let existing = write_translations_jsonl(
+            &dir,
+            "existing.jsonl",
+            &[("doc one.", "REUSED", "ok"), ("stale", "OLD", "error")],
+        );
+        let out = temp_path(&dir, "out.jsonl");
+        let params = TranslateParams {
+            existing: Some(existing),
+            ..translate_params(&units, &out)
+        };
+
+        let cancel = AtomicBool::new(false);
+        let outcome = run_translate(&params, &mut |_, _, _| {}, &cancel).unwrap();
+        assert_eq!(
+            outcome.message,
+            format!("translated 1, reused 1, failed 0 -> {out}")
+        );
+
+        let records = read_translations(Path::new(&out)).unwrap();
+        assert_eq!(records.len(), 2);
+        let reused = records.iter().find(|r| r.source == "doc one.").unwrap();
+        assert_eq!(reused.translation, "REUSED");
+    }
+
+    #[test]
+    fn translate_cancel_stops_at_item_boundary_and_flushes() {
+        let dir = TempDir::new().unwrap();
+        let units = write_units_jsonl(
+            &dir,
+            "units.jsonl",
+            &[("u1", "doc one."), ("u2", "doc two."), ("u3", "doc three.")],
+        );
+        let out = temp_path(&dir, "out.jsonl");
+        let params = translate_params(&units, &out);
+
+        // Cancel as soon as the first record is written: the next item must be
+        // skipped and the completed record already on disk.
+        let cancel = AtomicBool::new(false);
+        let flag = &cancel;
+        let mut progress = |done: usize, _total: usize, _path: &str| {
+            if done >= 1 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        };
+        let outcome = run_translate(&params, &mut progress, &cancel).unwrap();
+        assert_eq!(
+            outcome.message,
+            format!("interrupted; saved 1 translation records -> {out}")
+        );
+        assert!(outcome.interrupted);
+        assert_eq!(read_translations(Path::new(&out)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn translate_validates_required_inputs() {
+        let dir = TempDir::new().unwrap();
+        let out = temp_path(&dir, "out.jsonl");
+
+        let error = run_translate(
+            &TranslateParams {
+                out: out.clone(),
+                ..Default::default()
+            },
+            &mut |_, _, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error, "missing --units");
+
+        let error = run_translate(
+            &TranslateParams {
+                units: "units.jsonl".into(),
+                out: "  ".into(),
+                ..Default::default()
+            },
+            &mut |_, _, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error, "missing --out");
+    }
+
+    // -- map ------------------------------------------------------------------
+
+    #[test]
+    fn map_writes_and_previews() {
+        let dir = TempDir::new().unwrap();
+        let translations = write_translations_jsonl(
+            &dir,
+            "translations.jsonl",
+            &[
+                ("s1", "t1", "ok"),
+                ("s2", "t2", "ok"),
+                ("s3", "t3", "error"),
+                ("s4", "t4", "ok"),
+            ],
+        );
+        let out = temp_path(&dir, "map.json");
+        let outcome = run_map(&MapParams {
+            translations: translations.clone(),
+            out: out.clone(),
+            preview_limit: 2,
+        })
+        .unwrap();
+        // `write_map` only counts ok records; the preview shows all records.
+        assert_eq!(outcome.message, format!("wrote 3 entries -> {out}"));
+        assert_eq!(outcome.preview.len(), 2);
+        assert_eq!(outcome.preview[0].source, "s1");
+        assert_eq!(outcome.preview[0].status, "ok");
+        assert_eq!(outcome.preview[1].source, "s2");
+
+        // A preview limit above the record count keeps everything.
+        let outcome = run_map(&MapParams {
+            translations,
+            out: temp_path(&dir, "map2.json"),
+            preview_limit: 50,
+        })
+        .unwrap();
+        assert_eq!(outcome.preview.len(), 4);
+    }
+
+    #[test]
+    fn map_validates_required_inputs() {
+        let error = run_map(&MapParams {
+            translations: "  ".into(),
+            out: "map.json".into(),
+            preview_limit: 50,
+        })
+        .unwrap_err();
+        assert_eq!(error, "missing --translations");
+
+        let error = run_map(&MapParams {
+            translations: "t.jsonl".into(),
+            out: String::new(),
+            preview_limit: 50,
+        })
+        .unwrap_err();
+        assert_eq!(error, "missing --out");
+    }
 }
