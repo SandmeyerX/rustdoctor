@@ -30,6 +30,7 @@ enum View {
     Map,
 }
 
+#[derive(Default)]
 struct RustDoctor {
     current_view: View,
     collapsed: bool,
@@ -142,13 +143,7 @@ fn main() {
             ..Default::default()
         };
         app.open_window(win_opt, |_win, app| {
-            app.new(|_ctx| RustDoctor {
-                current_view: View::default(),
-                collapsed: false,
-                extract: None,
-                translate: None,
-                map: None,
-            })
+            app.new(|_ctx| RustDoctor::default())
         })
         .unwrap();
     });
