@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -94,15 +94,101 @@ impl TranslationsWriter {
 }
 
 pub fn write_map(path: &Path, records: &[TranslationRecord]) -> Result<usize, String> {
-    let mut map: HashMap<&str, &str> = HashMap::new();
+    let mut map: BTreeMap<&str, &str> = BTreeMap::new();
     for record in records {
-        if record.status == "ok" && !record.source.is_empty() {
+        if record.status == "ok"
+            && !record.source.is_empty()
+            && !record.translation.trim().is_empty()
+        {
             map.insert(&record.source, &record.translation);
         }
     }
-    let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(writer, &map)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("{}: missing file name", path.display()))?
+        .to_string_lossy();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+
+    let result = (|| -> Result<(), String> {
+        {
+            let file = File::create(&temp_path)
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, &map)
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            writer
+                .write_all(b"\n")
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+            writer
+                .flush()
+                .map_err(|error| format!("{}: {error}", temp_path.display()))?;
+        }
+        if let Err(rename_error) = fs::rename(&temp_path, path) {
+            if path.exists() {
+                fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+                fs::rename(&temp_path, path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            } else {
+                return Err(format!("{}: {rename_error}", path.display()));
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result?;
     Ok(map.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(source: &str, translation: &str) -> TranslationRecord {
+        TranslationRecord {
+            id: "id".to_string(),
+            path: "demo::item".to_string(),
+            kind: "function".to_string(),
+            source: source.to_string(),
+            translation: translation.to_string(),
+            status: "ok".to_string(),
+        }
+    }
+
+    #[test]
+    fn write_map_filters_empty_translations_and_sorts_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "rustdoctor-map-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let records = vec![
+            record("B source", "乙"),
+            record("Empty source", "  "),
+            record("A source", "甲"),
+        ];
+        let count = write_map(&path, &records).expect("write map");
+        assert_eq!(count, 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("\"A source\": \"甲\""), "{text}");
+        assert!(text.contains("\"B source\": \"乙\""), "{text}");
+        assert!(!text.contains("Empty source"), "{text}");
+        assert!(
+            text.find("A source").unwrap() < text.find("B source").unwrap(),
+            "{text}"
+        );
+    }
 }

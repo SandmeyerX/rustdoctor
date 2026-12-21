@@ -46,10 +46,7 @@ fn run() -> Result<ExitCode, String> {
             cmd_map(&args)?;
             false
         }
-        "run" => {
-            cmd_run(&args)?;
-            false
-        }
+        "run" => cmd_run(&args)?,
         "debug" => {
             cmd_debug(&args)?;
             false
@@ -149,7 +146,7 @@ fn cmd_translate(args: &[String]) -> Result<bool, String> {
     let mut existing: HashMap<String, String> = HashMap::new();
     if let Some(path) = options.get("existing") {
         for record in map::read_translations(Path::new(path))? {
-            if record.status == "ok" {
+            if record.status == "ok" && !record.translation.trim().is_empty() {
                 existing.insert(record.source, record.translation);
             }
         }
@@ -340,7 +337,7 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_run(args: &[String]) -> Result<(), String> {
+fn cmd_run(args: &[String]) -> Result<bool, String> {
     let options = Options::parse(args)?;
     let rustdoc = options.require("rustdoc")?;
     let source = options.require("source")?;
@@ -407,7 +404,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             translate_args.push(value.to_string());
         }
     }
-    cmd_translate(&translate_args)?;
+    let interrupted = cmd_translate(&translate_args)?;
+    if interrupted {
+        println!("interrupted; skipping map and html");
+        return Ok(true);
+    }
     cmd_map(&[
         "--translations".to_string(),
         translations_path.display().to_string(),
@@ -436,7 +437,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let index = html_dir.join(crate_name).join("index.html");
     println!("done: {}", index.display());
-    Ok(())
+    Ok(false)
 }
 
 fn cmd_debug(args: &[String]) -> Result<(), String> {

@@ -182,7 +182,7 @@ fn load_reusable(existing_path: Option<&str>) -> Result<HashMap<String, String>,
     let mut existing = HashMap::new();
     if let Some(path) = existing_path.filter(|p| !p.trim().is_empty()) {
         for record in read_translations(Path::new(path))? {
-            if record.status == "ok" {
+            if record.status == "ok" && !record.translation.trim().is_empty() {
                 existing.insert(record.source, record.translation);
             }
         }

@@ -157,6 +157,54 @@ pub fn mask(source: &str) -> Masked {
     Masked { text, slots }
 }
 
+/// Removes valid placeholders without requiring every slot to be present.
+///
+/// Used only to diagnose structural problems when strict unmasking fails.
+pub fn unmask_lossy(translated: &str, slots: &[Slot]) -> String {
+    let mut out = String::with_capacity(translated.len());
+    let mut rest = translated;
+    while let Some(start) = rest.find('⟦') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(end) = after.find('⟧') else {
+            out.push_str(after);
+            return out;
+        };
+        let token_end = end + '⟧'.len_utf8();
+        let token = &after[..token_end];
+        match parse_placeholder(token).and_then(|index| slots.get(index)) {
+            Some(slot) => out.push_str(&slot.original),
+            None => out.push_str(token),
+        }
+        rest = &after[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Returns true when `masked_text` contains text outside placeholder tokens.
+pub fn has_unmasked_text(masked_text: &str) -> bool {
+    let mut rest = masked_text;
+    let mut has_text = false;
+    while let Some(start) = rest.find('⟦') {
+        if rest[..start].chars().any(|ch| ch.is_ascii_alphabetic()) {
+            has_text = true;
+            break;
+        }
+        let after = &rest[start..];
+        if let Some(end) = after.find('⟧') {
+            rest = &after[end + '⟧'.len_utf8()..];
+        } else {
+            rest = after;
+            break;
+        }
+    }
+    if !has_text && rest.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        has_text = true;
+    }
+    has_text
+}
+
 pub fn unmask(translated: &str, slots: &[Slot]) -> Result<String, String> {
     match unmask_exact(translated, slots) {
         Ok(value) => Ok(value),

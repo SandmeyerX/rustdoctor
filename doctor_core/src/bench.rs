@@ -553,6 +553,30 @@ struct DocFacts {
     prose: String,
 }
 
+/// Validates that a translation preserves the hard structural constraints.
+pub fn validate_structure(source: &str, translation: &str) -> Result<(), String> {
+    let source = facts(source);
+    let translation = facts(translation);
+    let mut findings = Vec::new();
+    check_code_blocks(&source, &translation, &mut findings);
+    check_links(&source, &translation, &mut findings);
+    check_reference_definitions(&source, &translation, &mut findings);
+    check_inline_code(&source, &translation, &mut findings);
+    check_headings(&source, &translation, &mut findings);
+    check_block_skeleton(&source, &translation, &mut findings);
+    check_tables(&source, &translation, &mut findings);
+    let errors: Vec<String> = findings
+        .into_iter()
+        .filter(|finding| finding.severity == Severity::Error)
+        .map(|finding| format!("{}: {}", finding.check, finding.message))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 fn facts(text: &str) -> DocFacts {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES

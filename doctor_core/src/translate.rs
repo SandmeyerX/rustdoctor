@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::extract::Unit;
-use crate::md;
+use crate::{bench, md};
 
 pub trait Translator {
     fn translate(&self, unit: &Unit, masked_text: &str) -> Result<String, String>;
@@ -15,7 +15,7 @@ pub fn translate_unit(
     max_chars: usize,
 ) -> Result<String, String> {
     let masked = md::mask(&unit.source);
-    if !masked.text.chars().any(|ch| ch.is_ascii_alphabetic()) {
+    if !md::has_unmasked_text(&masked.text) {
         return Ok(unit.source.clone());
     }
 
@@ -42,11 +42,31 @@ pub fn translate_unit(
             last_error = error;
             continue;
         }
-
-        match md::unmask(&translated, &masked.slots) {
-            Ok(value) => return Ok(value),
-            Err(error) => last_error = error,
+        if translated.trim().is_empty() {
+            last_error = "empty translation from backend".to_string();
+            continue;
         }
+
+        let value = match md::unmask(&translated, &masked.slots) {
+            Ok(value) => value,
+            Err(error) => {
+                let lossy = md::unmask_lossy(&translated, &masked.slots);
+                last_error = match bench::validate_structure(&unit.source, &lossy) {
+                    Err(structure_error) => format!("{error}; {structure_error}"),
+                    Ok(()) => error,
+                };
+                continue;
+            }
+        };
+        if value.trim().is_empty() {
+            last_error = "empty translation from backend".to_string();
+            continue;
+        }
+        if let Err(error) = bench::validate_structure(&unit.source, &value) {
+            last_error = error;
+            continue;
+        }
+        return Ok(value);
     }
 
     Err(last_error)
@@ -348,4 +368,46 @@ fn clean_response(response: &str) -> String {
         text = text.trim_end().to_string();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(&'static str);
+
+    impl Translator for Fixed {
+        fn translate(&self, _unit: &Unit, _masked_text: &str) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    fn unit(source: &str) -> Unit {
+        Unit {
+            id: "unit-1".to_string(),
+            path: "demo::item".to_string(),
+            kind: "function".to_string(),
+            signature: "fn item()".to_string(),
+            source: source.to_string(),
+            span: None,
+            crate_name: "demo".to_string(),
+            crate_version: None,
+        }
+    }
+
+    #[test]
+    fn empty_translation_is_rejected() {
+        let error = translate_unit(&Fixed("  \n"), &unit("Returns a value."), 6000)
+            .expect_err("empty translation must fail");
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    #[test]
+    fn broken_markdown_structure_is_rejected() {
+        let source = "## Usage\n\nReturns a value.";
+        let error = translate_unit(&Fixed("### 用法\n\n返回一个值。"), &unit(source), 6000)
+            .expect_err("changed heading level must fail");
+        assert!(error.contains("heading"), "{error}");
+    }
+
 }
