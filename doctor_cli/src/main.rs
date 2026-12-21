@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use doctor_core::map::TranslationRecord;
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
-use doctor_core::{bench, builtin_docs, extract, map, md, translate};
+use doctor_core::{bench, builtin_docs, extract, html, map, md, translate};
 use indicatif::{ProgressBar, ProgressStyle};
 
 fn main() -> ExitCode {
@@ -44,6 +44,12 @@ fn run() -> Result<ExitCode, String> {
         }
         "map" => {
             cmd_map(&args)?;
+            false
+        }
+        "check-html" => {
+            if !cmd_check_html(&args)? {
+                exit = ExitCode::FAILURE;
+            }
             false
         }
         "run" => cmd_run(&args)?,
@@ -337,6 +343,27 @@ fn cmd_map(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_check_html(args: &[String]) -> Result<bool, String> {
+    let options = Options::parse(args)?;
+    let html_dir = options.require("html")?;
+    let report = html::check_dir(Path::new(&html_dir))?;
+    for issue in &report.issues {
+        println!(
+            "error [{}] {}: {}",
+            issue.check,
+            issue.file.display(),
+            issue.message
+        );
+    }
+    println!(
+        "check-html: checked {} files and {} links, {} issue(s)",
+        report.files,
+        report.links,
+        report.issues.len()
+    );
+    Ok(report.passed())
+}
+
 fn cmd_run(args: &[String]) -> Result<bool, String> {
     let options = Options::parse(args)?;
     let rustdoc = options.require("rustdoc")?;
@@ -488,6 +515,7 @@ Commands:\n\
   translate  --units <units.jsonl> --out <translations.jsonl> [--backend mock|openai] [--existing <file>] [--limit N]\n\
   eval       --translations <translations.jsonl> [--out <report.json>] [--markdown <report.md>]\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
+  check-html --html <html-dir>                       Validate ids, fragments, and links\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\

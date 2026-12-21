@@ -9,3 +9,6 @@ serde_json.workspace = true
 ureq.workspace = true
 rustdoc-types.workspace = true
 pulldown-cmark = "0.11"
+
+[dev-dependencies]
+tempfile = "3.27.0"
