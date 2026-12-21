@@ -352,6 +352,16 @@ fn merge_ranges(mut ranges: Vec<(Range<usize>, SlotKind)>) -> Vec<(Range<usize>,
     merged
 }
 
+pub(crate) fn is_url_terminator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(ch, '<' | '>' | '"' | '\'' | ')' | ']' | '}')
+        || matches!(
+            ch as u32,
+            // General punctuation, CJK symbols/punctuation, and fullwidth forms.
+            0x2010..=0x2027 | 0x3000..=0x303F | 0xFF00..=0xFFEF
+        )
+}
+
 fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, SlotKind)> {
     let mut ranges = Vec::new();
     let mut cursor = 0;
@@ -376,7 +386,7 @@ fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, SlotKind)> {
         let base = start + scheme_len;
         let mut end = base;
         for (offset, ch) in source[base..].char_indices() {
-            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | ')' | ']' | '}') {
+            if is_url_terminator(ch) {
                 break;
             }
             end = base + offset + ch.len_utf8();
@@ -824,6 +834,14 @@ mod tests {
             ["<https://example.com/a>", "https://example.com/b"]
         );
         assert_eq!(masked.text, "See ⟦RD0⟧ and ⟦RD1⟧.");
+    }
+
+    #[test]
+    fn bare_url_stops_at_fullwidth_punctuation() {
+        let masked = mask("参见 https://example.com/a。");
+        assert_eq!(masked.slots.len(), 1);
+        assert_eq!(masked.slots[0].original, "https://example.com/a");
+        assert_eq!(masked.text, "参见 ⟦RD0⟧。");
     }
 
     #[test]

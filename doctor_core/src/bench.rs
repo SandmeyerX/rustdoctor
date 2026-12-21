@@ -6,6 +6,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::map::TranslationRecord;
+use crate::md::is_url_terminator;
 use crate::rustcode;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -765,7 +766,7 @@ fn scan_bare_urls(text: &str) -> Vec<String> {
         let base = start + scheme_len;
         let mut end = base;
         for (offset, ch) in text[base..].char_indices() {
-            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | ')' | ']' | '}') {
+            if is_url_terminator(ch) {
                 break;
             }
             end = base + offset + ch.len_utf8();
@@ -945,6 +946,14 @@ mod tests {
         let unit = evaluate_unit(&record(source, translation));
         assert!(!unit.passed);
         assert_eq!(checks(&unit.findings, Severity::Error), ["bare_url"]);
+    }
+
+    #[test]
+    fn autolink_before_fullwidth_punctuation_passes() {
+        let source = "See <https://example.com/a> for details.";
+        let translation = "详情见（<https://example.com/a>）。";
+        let unit = evaluate_unit(&record(source, translation));
+        assert!(unit.passed, "{:?}", unit.findings);
     }
 
     #[test]
