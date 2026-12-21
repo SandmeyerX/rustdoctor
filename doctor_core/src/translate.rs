@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::extract::Unit;
-use crate::{bench, md};
+use crate::{bench, md, rustcode};
 
 pub trait Translator {
     fn translate(&self, unit: &Unit, masked_text: &str) -> Result<String, String>;
@@ -16,7 +16,22 @@ pub fn translate_unit(
 ) -> Result<String, String> {
     let masked = md::mask(&unit.source);
     if !md::has_unmasked_text(&masked.text) {
-        return Ok(unit.source.clone());
+        let mut last_error = String::new();
+        for _ in 0..MAX_ATTEMPTS {
+            let value = match translate_code_comments(translator, unit, &unit.source) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            };
+            if let Err(error) = bench::validate_structure(&unit.source, &value) {
+                last_error = error;
+                continue;
+            }
+            return Ok(value);
+        }
+        return Err(last_error);
     }
 
     let mut last_error = String::new();
@@ -62,6 +77,13 @@ pub fn translate_unit(
             last_error = "empty translation from backend".to_string();
             continue;
         }
+        let value = match translate_code_comments(translator, unit, &value) {
+            Ok(value) => value,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
+        };
         if let Err(error) = bench::validate_structure(&unit.source, &value) {
             last_error = error;
             continue;
@@ -70,6 +92,38 @@ pub fn translate_unit(
     }
 
     Err(last_error)
+}
+
+fn translate_code_comments(
+    translator: &dyn Translator,
+    unit: &Unit,
+    source: &str,
+) -> Result<String, String> {
+    let mut error = None;
+    let translated = rustcode::translate_rust_code_blocks(source, &mut |core| {
+        if error.is_some() {
+            return None;
+        }
+        match translator.translate(unit, core) {
+            Ok(translated) => {
+                let cleaned = translated.trim();
+                if cleaned.is_empty() {
+                    error = Some("empty comment translation from backend".to_string());
+                    None
+                } else {
+                    Some(cleaned.to_string())
+                }
+            }
+            Err(message) => {
+                error = Some(message);
+                None
+            }
+        }
+    });
+    match error {
+        Some(error) => Err(error),
+        None => Ok(translated),
+    }
 }
 
 fn split_chunks(text: &str, max_chars: usize) -> Vec<&str> {
@@ -428,4 +482,65 @@ mod tests {
         assert!(error.contains("heading"), "{error}");
     }
 
+    #[test]
+    fn comment_only_code_block_is_translated() {
+        let source = "```rust\n// Returns the value\nlet x = 1;\n```\n";
+        let translated = translate_unit(
+            &MockTranslator {
+                prefix: "译 ".to_string(),
+            },
+            &unit(source),
+            6000,
+        )
+        .expect("comment-only translation succeeds");
+        assert_eq!(
+            translated,
+            "```rust\n// 译 Returns the value\nlet x = 1;\n```\n"
+        );
+    }
+
+    #[test]
+    fn non_rust_code_comments_are_left_untouched() {
+        let source = "```text\n// keep this comment\nlet x = 1;\n```\n";
+        let translated = translate_unit(
+            &MockTranslator {
+                prefix: "译 ".to_string(),
+            },
+            &unit(source),
+            6000,
+        )
+        .expect("translation succeeds");
+        assert_eq!(translated, source);
+    }
+
+    #[test]
+    fn code_comments_are_translated_without_touching_code_or_strings() {
+        let source = "Example:\n\n```rust\n// Returns the value\nlet s = \"// not a comment\"; /* keep code */\nlet r = r#\"/* not comment */\"#;\n```\n\n- item\n\n  ```rust\n  // Indented comment\n  let x = \"// str\";\n  ```\n";
+        let translated = translate_unit(
+            &MockTranslator {
+                prefix: "译 ".to_string(),
+            },
+            &unit(source),
+            6000,
+        )
+        .expect("translation succeeds");
+        assert!(
+            translated.contains("// 译 Returns the value"),
+            "{translated}"
+        );
+        assert!(translated.contains("/* 译 keep code */"), "{translated}");
+        assert!(
+            translated.contains("let s = \"// not a comment\";"),
+            "{translated}"
+        );
+        assert!(
+            translated.contains("let r = r#\"/* not comment */\"#;"),
+            "{translated}"
+        );
+        assert!(
+            translated.contains("  // 译 Indented comment"),
+            "{translated}"
+        );
+        assert!(translated.contains("  let x = \"// str\";"), "{translated}");
+    }
 }

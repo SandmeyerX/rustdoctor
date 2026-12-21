@@ -6,6 +6,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::map::TranslationRecord;
+use crate::rustcode;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -303,7 +304,25 @@ fn check_code_blocks(source: &DocFacts, translation: &DocFacts, findings: &mut V
             ));
             return;
         }
-        if source_text != translation_text {
+        if rustcode::is_rust_code_block(source_lang) {
+            if rustcode::comments(source_text).len() != rustcode::comments(translation_text).len()
+                || rustcode::strip_comments(source_text)
+                    != rustcode::strip_comments(translation_text)
+            {
+                findings.push(Finding::error(
+                    "code_block",
+                    format!(
+                        "code block #{} code or strings changed: {}",
+                        index + 1,
+                        first_diff_line(
+                            &rustcode::strip_comments(source_text),
+                            &rustcode::strip_comments(translation_text)
+                        )
+                    ),
+                ));
+                return;
+            }
+        } else if source_text != translation_text {
             findings.push(Finding::error(
                 "code_block",
                 format!(
@@ -1033,6 +1052,23 @@ mod tests {
         assert_eq!(report.summary.passed, 1);
         assert_eq!(report.summary.failed, 1);
         assert_eq!(report.summary.error_counts.get("code_block"), Some(&1));
+    }
+
+    #[test]
+    fn translated_rust_comment_is_allowed() {
+        let source = "Example:\n\n```rust\n// Returns the value\nlet x = 1;\n```\n";
+        let translation = "示例：\n\n```rust\n// 返回该值\nlet x = 1;\n```\n";
+        let unit = evaluate_unit(&record(source, translation));
+        assert!(unit.passed, "{:?}", unit.findings);
+    }
+
+    #[test]
+    fn changed_code_inside_rust_block_still_fails() {
+        let source = "```rust\n// Returns the value\nlet x = 1;\n```\n";
+        let translation = "```rust\n// 返回该值\nlet x = 2;\n```\n";
+        let unit = evaluate_unit(&record(source, translation));
+        assert!(!unit.passed);
+        assert_eq!(checks(&unit.findings, Severity::Error), ["code_block"]);
     }
 
     #[test]
