@@ -396,6 +396,24 @@ mod tests {
     }
 
     #[test]
+    fn heading_translation_preserves_original_anchor() {
+        let source = "# Supported Rust versions\n\nSee [rustc 1.65+](#supported-rust-versions).\n\n## Example\n";
+        let translated = translate_unit(
+            &MockTranslator {
+                prefix: "译 ".to_string(),
+            },
+            &unit(source),
+            6000,
+        )
+        .expect("translation succeeds");
+        assert!(
+            translated.contains("{#supported-rust-versions}"),
+            "{translated}"
+        );
+        assert!(translated.contains("{#example}"), "{translated}");
+    }
+
+    #[test]
     fn empty_translation_is_rejected() {
         let error = translate_unit(&Fixed("  \n"), &unit("Returns a value."), 6000)
             .expect_err("empty translation must fail");

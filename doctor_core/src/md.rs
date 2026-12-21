@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -8,6 +9,7 @@ pub enum SlotKind {
     Inline,
     Link,
     Block,
+    Anchor,
 }
 
 impl SlotKind {
@@ -15,6 +17,7 @@ impl SlotKind {
         match self {
             SlotKind::InlineCode => 0,
             SlotKind::Inline => 1,
+            SlotKind::Anchor => 1,
             SlotKind::Link => 2,
             SlotKind::Block => 3,
         }
@@ -30,9 +33,10 @@ impl SlotKind {
 
     /// Repeating inline markup is harmless: the translation often needs to
     /// name a code item twice ("returns it" -> "返回该 `Ident`"). Repeating a
-    /// block would duplicate an entire code sample, so blocks stay strict.
+    /// block or heading anchor would duplicate structural markup, so those
+    /// stay strict.
     pub fn allows_repeat(self) -> bool {
-        self != SlotKind::Block
+        !matches!(self, SlotKind::Block | SlotKind::Anchor)
     }
 }
 
@@ -49,18 +53,35 @@ pub struct Masked {
     pub slots: Vec<Slot>,
 }
 
+struct HeadingState {
+    range: Range<usize>,
+    explicit_id: Option<String>,
+    slug: String,
+}
+
 pub fn mask(source: &str) -> Masked {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS;
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut ranges: Vec<(Range<usize>, SlotKind)> = Vec::new();
     let mut scan_skip: Vec<Range<usize>> = Vec::new();
+    let mut injections: Vec<(usize, String)> = Vec::new();
     let mut stack: Vec<(TagEnd, Option<(usize, SlotKind)>, bool)> = Vec::new();
+    let mut heading: Option<HeadingState> = None;
+    let mut id_map: HashMap<String, usize> = HashMap::new();
 
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
             Event::Start(tag) => {
+                if let Tag::Heading { ref id, .. } = tag {
+                    heading = Some(HeadingState {
+                        range: range.clone(),
+                        explicit_id: id.as_ref().map(|id| id.to_string()),
+                        slug: String::new(),
+                    });
+                }
                 if matches!(tag, Tag::FootnoteDefinition(_))
                     && let Some(end) = footnote_marker_end(source, range.start)
                 {
@@ -97,10 +118,37 @@ pub fn mask(source: &str) -> Masked {
                         }
                     }
                 }
+                if matches!(end, TagEnd::Heading(_))
+                    && let Some(heading) = heading.take()
+                {
+                    let candidate = heading
+                        .explicit_id
+                        .clone()
+                        .unwrap_or_else(|| heading.slug.clone());
+                    let derived = derive_id(&mut id_map, candidate);
+                    if heading.explicit_id.is_none()
+                        && !heading.slug.is_empty()
+                        && let Some(pos) = heading_insertion_position(source, &heading.range)
+                    {
+                        injections.push((pos, format!("{{#{derived}}}")));
+                    }
+                }
             }
-            Event::Code(_) => {
+            Event::Code(code) => {
+                if let Some(heading) = heading.as_mut()
+                    && heading.explicit_id.is_none()
+                {
+                    heading.slug.extend(code.chars().filter_map(slugify));
+                }
                 ranges.push((range.clone(), SlotKind::InlineCode));
                 scan_skip.push(range);
+            }
+            Event::Text(text) => {
+                if let Some(heading) = heading.as_mut()
+                    && heading.explicit_id.is_none()
+                {
+                    heading.slug.extend(text.chars().filter_map(slugify));
+                }
             }
             Event::InlineHtml(_) => {
                 ranges.push((range.clone(), SlotKind::Inline));
@@ -123,36 +171,62 @@ pub fn mask(source: &str) -> Masked {
     let occupied = ranges.clone();
     ranges.extend(scan_unresolved_shortcut_links(source, &occupied));
 
+    injections.sort_by_key(|(pos, _)| *pos);
     let ranges = merge_ranges(ranges);
     let mut text = String::with_capacity(source.len());
-    let mut slots = Vec::with_capacity(ranges.len());
-    let mut last = 0;
+    let mut slots = Vec::with_capacity(ranges.len() + injections.len());
+    let mut cursor = 0usize;
+    let mut injection_index = 0usize;
 
-    for (range, kind) in ranges {
-        if range.start < last || range.end > source.len() || range.start >= range.end {
-            continue;
-        }
-        text.push_str(&source[last..range.start]);
+    let push_anchor = |text: &mut String, slots: &mut Vec<Slot>, injection: &str| {
         let index = slots.len();
         let placeholder = format!("⟦RD{index}⟧");
-        if kind == SlotKind::Block && !text.ends_with('\n') && range.start != 0 {
-            text.push('\n');
-        }
         text.push_str(&placeholder);
-        if kind == SlotKind::Block
-            && !source[range.end..].starts_with('\n')
-            && range.end != source.len()
-        {
-            text.push('\n');
+        slots.push(Slot {
+            placeholder,
+            original: injection.to_string(),
+            kind: SlotKind::Anchor,
+        });
+    };
+
+    for (range, kind) in ranges {
+        if range.start < cursor || range.end > source.len() || range.start >= range.end {
+            continue;
         }
+        while injection_index < injections.len() && injections[injection_index].0 <= range.start {
+            let pos = injections[injection_index].0.max(cursor).min(source.len());
+            if pos > cursor {
+                text.push_str(&source[cursor..pos]);
+                cursor = pos;
+            }
+            push_anchor(&mut text, &mut slots, &injections[injection_index].1);
+            injection_index += 1;
+        }
+        if range.start > cursor {
+            text.push_str(&source[cursor..range.start]);
+        }
+        let index = slots.len();
+        let placeholder = format!("⟦RD{index}⟧");
+        text.push_str(&placeholder);
         slots.push(Slot {
             placeholder,
             original: source[range.clone()].to_string(),
             kind,
         });
-        last = range.end;
+        cursor = range.end;
     }
-    text.push_str(&source[last..]);
+    while injection_index < injections.len() {
+        let pos = injections[injection_index].0.max(cursor).min(source.len());
+        if pos > cursor {
+            text.push_str(&source[cursor..pos]);
+            cursor = pos;
+        }
+        push_anchor(&mut text, &mut slots, &injections[injection_index].1);
+        injection_index += 1;
+    }
+    if cursor < source.len() {
+        text.push_str(&source[cursor..]);
+    }
 
     Masked { text, slots }
 }
@@ -330,6 +404,116 @@ fn footnote_marker_end(source: &str, start: usize) -> Option<usize> {
     }
     let close = rest.find("]:")?;
     Some(start + close + 2)
+}
+
+fn slugify(c: char) -> Option<char> {
+    if c.is_alphanumeric() || c == '-' || c == '_' {
+        if c.is_ascii() {
+            Some(c.to_ascii_lowercase())
+        } else {
+            Some(c)
+        }
+    } else if c.is_whitespace() && c.is_ascii() {
+        Some('-')
+    } else {
+        None
+    }
+}
+
+fn is_default_id(id: &str) -> bool {
+    matches!(
+        id,
+        "help"
+            | "settings"
+            | "not-displayed"
+            | "alternative-display"
+            | "search"
+            | "crate-search"
+            | "crate-search-div"
+            | "themeStyle"
+            | "settings-menu"
+            | "help-button"
+            | "sidebar-button"
+            | "main-content"
+            | "toggle-all-docs"
+            | "all-types"
+            | "default-settings"
+            | "sidebar-vars"
+            | "copy-path"
+            | "rustdoc-toc"
+            | "rustdoc-modnav"
+            | "fields"
+            | "variants"
+            | "implementors-list"
+            | "synthetic-implementors-list"
+            | "foreign-impls"
+            | "implementations"
+            | "trait-implementations"
+            | "synthetic-implementations"
+            | "blanket-implementations"
+            | "required-associated-types"
+            | "provided-associated-types"
+            | "provided-associated-consts"
+            | "required-associated-consts"
+            | "required-methods"
+            | "provided-methods"
+            | "dyn-compatibility"
+            | "implementors"
+            | "synthetic-implementors"
+            | "implementations-list"
+            | "trait-implementations-list"
+            | "synthetic-implementations-list"
+            | "blanket-implementations-list"
+            | "deref-methods"
+            | "layout"
+            | "aliased-type"
+    )
+}
+
+fn derive_id(map: &mut HashMap<String, usize>, candidate: String) -> String {
+    let id = match map.get_mut(&candidate) {
+        None => {
+            if is_default_id(&candidate) {
+                let id = format!("{candidate}-1");
+                map.insert(candidate, 2);
+                id
+            } else {
+                candidate
+            }
+        }
+        Some(next) => {
+            let id = format!("{candidate}-{next}");
+            *next += 1;
+            id
+        }
+    };
+    map.insert(id.clone(), 1);
+    id
+}
+
+fn heading_insertion_position(source: &str, range: &Range<usize>) -> Option<usize> {
+    let slice = source.get(range.clone())?;
+    let trimmed = slice.trim_end_matches(['\n', '\r']);
+    let last_line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+    if is_setext_underline(last_line) {
+        // Insert at the end of the last content line, before the underline.
+        let newline = trimmed.rfind('\n')?;
+        let insert = if newline > 0 && trimmed.as_bytes()[newline - 1] == b'\r' {
+            newline - 1
+        } else {
+            newline
+        };
+        Some(range.start + insert)
+    } else {
+        // ATX heading, possibly inside a list or block quote.
+        Some(range.start + trimmed.len())
+    }
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let stripped = line.trim_start_matches([' ', '\t', '>']).trim_end();
+    !stripped.is_empty()
+        && (stripped.chars().all(|ch| ch == '=') || stripped.chars().all(|ch| ch == '-'))
 }
 
 fn scan_reference_definitions(source: &str) -> Vec<(Range<usize>, SlotKind)> {
@@ -677,6 +861,30 @@ mod tests {
             "{:?}",
             masked.slots
         );
+    }
+
+    #[test]
+    fn heading_anchors_support_setext_and_container_prefixes() {
+        let source =
+            "> # Quoted heading\n>\n> text\n\n- # List heading\n\nSetext heading\n==============\n";
+        let masked = mask(source);
+        let unmasked = unmask(&masked.text, &masked.slots).unwrap();
+        assert_eq!(
+            unmasked,
+            "> # Quoted heading{#quoted-heading}\n>\n> text\n\n- # List heading{#list-heading}\n\nSetext heading{#setext-heading}\n==============\n"
+        );
+    }
+
+    #[test]
+    fn heading_anchors_follow_rustdoc_slug_and_dedup_rules() {
+        let masked = mask("# Example\n\n# Example\n\n# Search\n\n## Title {#custom}\n");
+        let anchors: Vec<&str> = masked
+            .slots
+            .iter()
+            .filter(|slot| slot.kind == SlotKind::Anchor)
+            .map(|slot| slot.original.as_str())
+            .collect();
+        assert_eq!(anchors, ["{#example}", "{#example-1}", "{#search-1}"]);
     }
 
     #[test]
