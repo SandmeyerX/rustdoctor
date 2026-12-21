@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["doctor_cli", "doctor_core", "doctor_gui"]
+exclude = ["rust"]
 default-members = ["doctor_cli", "doctor_core"]
 
 [workspace.dependencies]

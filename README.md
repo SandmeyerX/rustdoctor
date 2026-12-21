@@ -29,7 +29,7 @@ flowchart LR
 
 | 部分 | 状态 |
 |---|---|
-| `doctor_cli` | 可用命令：extract / translate / eval / map / run / debug |
+| `doctor_cli` | 可用命令：extract / translate / eval / map / check-html / run / debug |
 | `doctor_core` | 可用：提取、Markdown 保护、翻译后端、map、结构性检查 |
 | `doctor_gui` | ⚠️WIP：实现性可用，基于 gpui-kit 实现界面，还在开发中 |
 | 翻译后端 | `openai` / `hy2-mt` 可接入本地或远程 OpenAI 兼容服务；`mock` 用于测试 |
@@ -41,9 +41,12 @@ flowchart LR
 
 - **从 rustdoc JSON 提取**：支持单个 JSON 或目录批量提取，按 unit id 去重。
 - **Markdown 保护**：代码块、inline code、链接、图片、HTML、脚注、引用定义、标题属性自动替换成占位符，翻译后再还原。
+- **标题锚点保留**：翻译标题时按 rustdoc 同款规则计算原英文标题锚点并注入显式 ID；配合 patched rustdoc，`[text](#english-anchor)` 在译文页面仍能跳转（重复标题也会按 `foo`、`foo-1` 规则去重）。
+- **代码块注释翻译**：只扫描 Rust 风格代码块（`rust`、`ignore`、`compile_fail`、`should_panic`、`no_run`、`test_harness`、`edition*` 或无语言标记），逐条翻译自然语言注释；不翻译代码本身、字符串字面量和非 Rust 代码块，保留注释符、缩进与 fence。
 - **长文档切分**：按 UTF-8 字符边界切分，支持传入 `--max-chars` 控制单次请求大小。
-- **格式校验与重试**：检查占位符是否缺失、越界或重复；块级占位符不允许重复，inline 占位符允许重复；当格式损坏时自动重试一次。
-- **增量翻译**：翻译时支持传入 `--existing` 复用已正常翻译的译文。
+- **格式校验与重试**：检查占位符是否缺失、越界或重复；块级占位符不允许重复，inline 占位符允许重复；空译文或结构损坏时自动重试一次。
+- **增量翻译**：翻译时支持传入 `--existing` 复用已正常翻译的译文；中断前会保存已完成译文。
+- **HTML 检查**：`check-html` 检查重复 id、页内/跨页锚点与缺失相对链接，支持 percent-encoded fragment 和源码行号范围，忽略 `script`/`style` 内容。
 - **多种翻译后端**：`mock`、`openai`、`hy2-mt` 等，并易于拓展。
 
 ## 环境要求
@@ -242,7 +245,27 @@ cargo run -p doctor_cli -- map \
   --out out/ryu-map.json
 ```
 
-只写入 `status=ok` 且 `source` 非空的记录。map 的 key 是原文，value 是译文。
+只写入 `status=ok`、`source` 非空且译文非空的记录，并按 key 排序后原子写入。map 的 key 是原文，value 是译文。
+
+### check-html
+
+检查 rustdoc 生成的 HTML 目录：
+
+```bash
+cargo run -p doctor_cli -- check-html --html out/ryu/html
+```
+
+- 检查重复 `id`、缺失的页内/跨页 fragment、缺失的相对链接目标。
+- 支持 percent-encoded fragment、源码页行号范围（如 `#1-2`），并忽略 `script`/`style` 内的内容。
+- 单 crate 直接生成 HTML 时根部通常没有 `index.html`，`help.html`/`settings.html` 中指向 `./index.html` 的返回链接会被视为可选，不报错。
+- 用 `cargo rustdoc` 生成时，`--html` 应指向包含 `<crate>/` 与 `src/` 的 `target/doc`，而不是 `target/doc/<crate>`，否则源码页的 `../src/...` 链接会落到扫描根目录之外。
+- 有 error 时退出码为 1，可直接用于生成文档后的验证。
+
+使用 patched rustdoc 生成 HTML 后建议执行一次：
+
+```bash
+cargo run -p doctor_cli -- check-html --html out/ryu/html
+```
 
 ### eval
 
@@ -350,6 +373,8 @@ uv run bench/scripts/chrf.py \
 
 - **GUI 还不成熟**：`doctor_gui` 目前正在开发中。
 - **对原文部分的提取仍不完整**：主要来自 `alloc` 的 primitive inherent impl（`to_vec`、`sort`、`flatten` 等）和 `std::io::Error`、`Option`/`Result` 等 re-export/inline 后的文档片段差异。
-- **标题链接 anchor 未处理**：翻译标题后，`[text](#english-anchor)` 仍然指向英文 anchor，会跳转失败。
+- **代码块注释仅覆盖 Rust 代码块**：非 Rust 代码块、字符串字面量、代码本身均保持原文；注释翻译依赖模型保持单行/块注释结构，结构异常时会保留原注释。
+- **标题锚点需要 patched rustdoc**：医生工具会为无显式 id 的标题注入原英文锚点 `{#slug}`；未打补丁的 rustdoc 不启用 `ENABLE_HEADING_ATTRIBUTES` 时会把 `{#slug}` 当作普通文本显示。
+- **重导出的外部项需要单独提取依赖文档**：rustdoc JSON 的 `index` 只包含当前 crate 的 item；像 `argon2` 重导出的 `password_hash::{PasswordHasher, PasswordVerifier, CustomizedPasswordHasher}` 与 `phc::PasswordHash`，需要为定义它们的依赖 crate 生成 rustdoc JSON（feature 与目标 crate 保持一致），`extract` 后把翻译合并进同一个 map，否则这些页面会保持英文。
 - **搜索功能仍是英文**：搜索索引没有本地化，不能搜索其他语言。
 - **benchmark 暂未可用**：如果你熟悉如何为翻译质量构建 benchmark，我们非常乐意接受你的 PR！
