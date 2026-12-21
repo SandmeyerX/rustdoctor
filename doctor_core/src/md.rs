@@ -55,11 +55,17 @@ pub fn mask(source: &str) -> Masked {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS;
     let mut ranges: Vec<(Range<usize>, SlotKind)> = Vec::new();
-    let mut stack: Vec<(TagEnd, Option<(usize, SlotKind)>)> = Vec::new();
+    let mut scan_skip: Vec<Range<usize>> = Vec::new();
+    let mut stack: Vec<(TagEnd, Option<(usize, SlotKind)>, bool)> = Vec::new();
 
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
             Event::Start(tag) => {
+                if matches!(tag, Tag::FootnoteDefinition(_))
+                    && let Some(end) = footnote_marker_end(source, range.start)
+                {
+                    ranges.push((range.start..end, SlotKind::Inline));
+                }
                 let protect = match &tag {
                     Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) => {
                         Some(SlotKind::Block)
@@ -67,23 +73,42 @@ pub fn mask(source: &str) -> Masked {
                     Tag::Link { .. } | Tag::Image { .. } => Some(SlotKind::Link),
                     _ => None,
                 };
-                stack.push((tag.to_end(), protect.map(|kind| (range.start, kind))));
+                let skip_scan = matches!(
+                    tag,
+                    Tag::CodeBlock(_)
+                        | Tag::MetadataBlock(_)
+                        | Tag::Link { .. }
+                        | Tag::Image { .. }
+                );
+                stack.push((
+                    tag.to_end(),
+                    protect.map(|kind| (range.start, kind)),
+                    skip_scan,
+                ));
             }
             Event::End(end) => {
-                if let Some((expected, start)) = stack.pop() {
+                if let Some((expected, start, skip_scan)) = stack.pop() {
                     debug_assert_eq!(expected, end);
                     if let Some((start, kind)) = start {
-                        ranges.push((start..range.end, kind));
+                        let full = start..range.end;
+                        ranges.push((full.clone(), kind));
+                        if skip_scan {
+                            scan_skip.push(full);
+                        }
                     }
                 }
             }
             Event::Code(_) => {
-                ranges.push((range, SlotKind::InlineCode));
+                ranges.push((range.clone(), SlotKind::InlineCode));
+                scan_skip.push(range);
+            }
+            Event::InlineHtml(_) => {
+                ranges.push((range.clone(), SlotKind::Inline));
+                scan_skip.push(range);
             }
             Event::InlineMath(_)
             | Event::DisplayMath(_)
             | Event::Html(_)
-            | Event::InlineHtml(_)
             | Event::FootnoteReference(_) => {
                 ranges.push((range, SlotKind::Inline));
             }
@@ -94,6 +119,9 @@ pub fn mask(source: &str) -> Masked {
     ranges.extend(scan_bare_urls(source));
     ranges.extend(scan_reference_definitions(source));
     ranges.extend(scan_heading_attributes(source));
+    ranges.extend(scan_html_containers(source, &scan_skip));
+    let occupied = ranges.clone();
+    ranges.extend(scan_unresolved_shortcut_links(source, &occupied));
 
     let ranges = merge_ranges(ranges);
     let mut text = String::with_capacity(source.len());
@@ -247,19 +275,56 @@ fn scan_bare_urls(source: &str) -> Vec<(Range<usize>, SlotKind)> {
     ranges
 }
 
+fn footnote_marker_end(source: &str, start: usize) -> Option<usize> {
+    let rest = source.get(start..)?;
+    if !rest.starts_with("[^") {
+        return None;
+    }
+    let close = rest.find("]:")?;
+    Some(start + close + 2)
+}
+
 fn scan_reference_definitions(source: &str) -> Vec<(Range<usize>, SlotKind)> {
-    let mut ranges = Vec::new();
-    let mut line_start = 0;
-    for line in source.split_inclusive('\n') {
-        let line_end = line_start + line.len();
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[')
-            && let Some(close) = trimmed.find("]:")
-            && close > 1
-        {
-            ranges.push((line_start..line_end, SlotKind::Block));
+    let lines: Vec<(usize, &str)> = {
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            lines.push((offset, line));
+            offset += line.len();
         }
-        line_start = line_end;
+        lines
+    };
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let (line_start, line) = lines[index];
+        let trimmed = line.trim_start();
+        let candidate = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.find("]:").and_then(|close| {
+                let label = &rest[..close];
+                (!label.is_empty() && !label.starts_with('^')).then_some(close)
+            })
+        } else {
+            None
+        };
+        if candidate.is_none() {
+            index += 1;
+            continue;
+        }
+        let mut end = line_start + line.len();
+        let mut next = index + 1;
+        while next < lines.len() {
+            let (next_start, next_line) = lines[next];
+            if next_line.trim().is_empty()
+                || !(next_line.starts_with(' ') || next_line.starts_with('\t'))
+            {
+                break;
+            }
+            end = next_start + next_line.len();
+            next += 1;
+        }
+        ranges.push((line_start..end, SlotKind::Block));
+        index = next;
     }
     ranges
 }
@@ -277,6 +342,204 @@ fn scan_heading_attributes(source: &str) -> Vec<(Range<usize>, SlotKind)> {
         cursor = end;
     }
     ranges
+}
+
+fn scan_unresolved_shortcut_links(
+    source: &str,
+    occupied: &[(Range<usize>, SlotKind)],
+) -> Vec<(Range<usize>, SlotKind)> {
+    let bytes = source.as_bytes();
+    let mut ranges = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((range, _)) = occupied
+            .iter()
+            .find(|(range, _)| range.start <= i && i < range.end)
+        {
+            i = range.end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => {
+                if bytes.get(i + 1) != Some(&b'^') {
+                    stack.push(i);
+                }
+            }
+            b']' => {
+                if let Some(open) = stack.pop()
+                    && open + 1 < i
+                {
+                    ranges.push((open..i + 1, SlotKind::Link));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges
+}
+
+const HTML_CONTAINER_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "script",
+    "section",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+fn scan_html_containers(source: &str, skip: &[Range<usize>]) -> Vec<(Range<usize>, SlotKind)> {
+    let mut ranges = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if source[i..].starts_with("<!--") {
+            if let Some(close) = source[i + 4..].find("-->") {
+                i += 4 + close + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if skip.iter().any(|range| range.start <= i && i < range.end) {
+            i += 1;
+            continue;
+        }
+        let Some((name, tag_end, closing, self_closing)) = parse_html_tag(source, i) else {
+            i += 1;
+            continue;
+        };
+        if closing || self_closing || !HTML_CONTAINER_TAGS.contains(&name.as_str()) {
+            i = tag_end;
+            continue;
+        }
+        if let Some(close_end) = find_matching_html_close(source, tag_end, &name) {
+            let mut end = close_end;
+            if source[end..].starts_with("\r\n") {
+                end += 2;
+            } else if source[end..].starts_with('\n') {
+                end += 1;
+            }
+            ranges.push((i..end, SlotKind::Block));
+            i = end;
+        } else {
+            i = tag_end;
+        }
+    }
+    ranges
+}
+
+/// Returns (lowercase tag name, end offset after `>`, is closing, self-closing).
+fn parse_html_tag(source: &str, start: usize) -> Option<(String, usize, bool, bool)> {
+    let bytes = source.as_bytes();
+    let mut i = start + 1;
+    let closing = bytes.get(i) == Some(&b'/');
+    if closing {
+        i += 1;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let name_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let name = source[name_start..i].to_ascii_lowercase();
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws = b' ';
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(active) = quote {
+            if byte == active {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            let self_closing = last_non_ws == b'/';
+            return Some((name, i + 1, closing, self_closing));
+        } else if !byte.is_ascii_whitespace() {
+            last_non_ws = byte;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_html_close(source: &str, mut i: usize, name: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if source[i..].starts_with("<!--") {
+            if let Some(close) = source[i + 4..].find("-->") {
+                i += 4 + close + 3;
+                continue;
+            }
+            return None;
+        }
+        let Some((tag_name, tag_end, closing, self_closing)) = parse_html_tag(source, i) else {
+            i += 1;
+            continue;
+        };
+        if tag_name == name {
+            if closing {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(tag_end);
+                }
+            } else if !self_closing {
+                depth += 1;
+            }
+        }
+        i = tag_end;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -314,5 +577,72 @@ mod tests {
         let error =
             unmask("返回一个范围。", &masked.slots).expect_err("missing slots are rejected");
         assert!(error.contains("is missing"), "{error}");
+    }
+
+    #[test]
+    fn autolinks_are_protected_whole() {
+        let masked = mask("See <https://example.com/a> and https://example.com/b.");
+        let originals: Vec<&str> = masked
+            .slots
+            .iter()
+            .map(|slot| slot.original.as_str())
+            .collect();
+        assert_eq!(
+            originals,
+            ["<https://example.com/a>", "https://example.com/b"]
+        );
+        assert_eq!(masked.text, "See ⟦RD0⟧ and ⟦RD1⟧.");
+    }
+
+    #[test]
+    fn unresolved_shortcut_links_are_protected_whole() {
+        let masked = mask("See [`Vec`] and [Foo].");
+        let originals: Vec<&str> = masked
+            .slots
+            .iter()
+            .map(|slot| slot.original.as_str())
+            .collect();
+        assert_eq!(originals, ["[`Vec`]", "[Foo]"]);
+        assert_eq!(masked.text, "See ⟦RD0⟧ and ⟦RD1⟧.");
+    }
+
+    #[test]
+    fn html_container_spanning_a_blank_line_is_protected_whole() {
+        let source = "<div class=\"warning\">\n\nDo not translate **this**.\n\n</div>\n";
+        let masked = mask(source);
+        assert_eq!(masked.slots.len(), 1);
+        assert_eq!(masked.slots[0].kind, SlotKind::Block);
+        assert_eq!(masked.slots[0].original, source);
+    }
+
+    #[test]
+    fn footnote_definition_marker_is_protected_but_body_is_not() {
+        let masked = mask("See[^1].\n\n[^1]: First line body.\n    continuation line.\n");
+        assert!(masked.text.contains("First line body."), "{}", masked.text);
+        assert!(
+            masked.text.contains("continuation line."),
+            "{}",
+            masked.text
+        );
+        assert!(
+            masked.slots.iter().any(|slot| slot.original == "[^1]:"),
+            "{:?}",
+            masked.slots
+        );
+    }
+
+    #[test]
+    fn multiline_reference_definition_is_protected_whole() {
+        let source = "[a]:\n  https://example.com\n  \"Title\"\n\nSee [a].\n";
+        let masked = mask(source);
+        assert_eq!(masked.slots.len(), 2);
+        assert_eq!(
+            masked.slots[0].original,
+            "[a]:\n  https://example.com\n  \"Title\"\n"
+        );
+        assert_eq!(masked.slots[0].kind, SlotKind::Block);
+        assert_eq!(masked.slots[1].original, "[a]");
+        assert_eq!(masked.slots[1].kind, SlotKind::Link);
+        assert_eq!(masked.text, "⟦RD0⟧\nSee ⟦RD1⟧.\n");
     }
 }

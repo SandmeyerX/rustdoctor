@@ -336,6 +336,21 @@ fn check_links(source: &DocFacts, translation: &DocFacts, findings: &mut Vec<Fin
         ));
     }
 
+    let (missing, extra) = multiset_diff(&source.link_texts, &translation.link_texts);
+    if !missing.is_empty() || !extra.is_empty() {
+        let mut parts = Vec::new();
+        if !missing.is_empty() {
+            parts.push(format!("missing {}", summarize(&missing)));
+        }
+        if !extra.is_empty() {
+            parts.push(format!("unexpected {}", summarize(&extra)));
+        }
+        findings.push(Finding::error(
+            "link_text",
+            format!("link/image text changed: {}", parts.join("; ")),
+        ));
+    }
+
     let (missing, extra) = multiset_diff(&source.bare_urls, &translation.bare_urls);
     if !missing.is_empty() {
         findings.push(Finding::error(
@@ -527,6 +542,7 @@ fn check_untranslated(source: &DocFacts, translation: &DocFacts, findings: &mut 
 struct DocFacts {
     code_blocks: Vec<(String, String)>,
     links: Vec<String>,
+    link_texts: Vec<String>,
     bare_urls: Vec<String>,
     refdefs: Vec<String>,
     inline_codes: Vec<String>,
@@ -548,6 +564,7 @@ fn facts(text: &str) -> DocFacts {
         ..DocFacts::default()
     };
     let mut in_code: Option<(String, String)> = None;
+    let mut link_texts: Vec<String> = Vec::new();
     let mut table_rows = 0usize;
     let mut table_columns = 0usize;
     let mut row_columns = 0usize;
@@ -586,6 +603,7 @@ fn facts(text: &str) -> DocFacts {
                 Tag::MetadataBlock(_) => facts.skeleton.push("metadata_block"),
                 Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                     facts.links.push(dest_url.to_string());
+                    link_texts.push(String::new());
                 }
                 _ => {}
             },
@@ -593,6 +611,11 @@ fn facts(text: &str) -> DocFacts {
                 TagEnd::CodeBlock => {
                     if let Some((language, content)) = in_code.take() {
                         facts.code_blocks.push((language, content));
+                    }
+                }
+                TagEnd::Link | TagEnd::Image => {
+                    if let Some(text) = link_texts.pop() {
+                        facts.link_texts.push(text);
                     }
                 }
                 TagEnd::TableHead => table_columns = table_columns.max(row_columns),
@@ -604,10 +627,16 @@ fn facts(text: &str) -> DocFacts {
                 if let Some((_, content)) = in_code.as_mut() {
                     content.push_str(&value);
                 } else {
+                    if let Some(link_text) = link_texts.last_mut() {
+                        link_text.push_str(&value);
+                    }
                     facts.prose.push_str(&value);
                 }
             }
             Event::Code(value) if in_code.is_none() => {
+                if let Some(link_text) = link_texts.last_mut() {
+                    link_text.push_str(&value);
+                }
                 facts.inline_codes.push(value.to_string());
             }
             _ => {}
@@ -834,7 +863,7 @@ mod tests {
         let source =
             "Returns a `Span` from the [docs](https://example.com).\n\n```rust\nlet x = 1;\n```\n";
         let translation =
-            "从 [文档](https://example.com) 返回一个 `Span`。\n\n```rust\nlet x = 1;\n```\n";
+            "从 [docs](https://example.com) 返回一个 `Span`。\n\n```rust\nlet x = 1;\n```\n";
         let unit = evaluate_unit(&record(source, translation));
         assert!(unit.passed, "{:?}", unit.findings);
         assert!(unit.findings.is_empty(), "{:?}", unit.findings);
@@ -852,7 +881,7 @@ mod tests {
     #[test]
     fn translated_link_url_fails() {
         let source = "See [docs](https://example.com/reference).";
-        let translation = "见 [文档](https://example.com/zh/reference)。";
+        let translation = "见 [docs](https://example.com/zh/reference)。";
         let unit = evaluate_unit(&record(source, translation));
         assert!(!unit.passed);
         assert_eq!(checks(&unit.findings, Severity::Error), ["link_url"]);
@@ -980,5 +1009,14 @@ mod tests {
         assert_eq!(report.summary.passed, 1);
         assert_eq!(report.summary.failed, 1);
         assert_eq!(report.summary.error_counts.get("code_block"), Some(&1));
+    }
+
+    #[test]
+    fn translated_link_text_fails() {
+        let source = "See [docs](https://example.com).";
+        let translation = "见 [文档](https://example.com)。";
+        let unit = evaluate_unit(&record(source, translation));
+        assert!(!unit.passed);
+        assert_eq!(checks(&unit.findings, Severity::Error), ["link_text"]);
     }
 }
