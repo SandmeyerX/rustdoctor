@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -201,6 +201,56 @@ pub struct ManualRecord {
     pub translation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Result of scanning a shared manual file.
+///
+/// `records` keeps the first valid record per `(item_id, source_hash)` key.
+/// Duplicate records for the same key with different translations are counted
+/// in `conflicts` instead of being returned as usable records.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ManualScan {
+    pub records: Vec<ManualRecord>,
+    pub conflicts: usize,
+}
+
+/// Counts derived from a crate's current units, matching auto records, and
+/// the shared manual records viewed from that crate's perspective.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatusCounts {
+    pub units: usize,
+    pub auto_ok: usize,
+    pub auto_error: usize,
+    pub manual_active: usize,
+    pub manual_stale: usize,
+    pub manual_obsolete: usize,
+    pub manual_conflict: usize,
+    pub pending: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrateStatus {
+    pub crate_key: String,
+    pub crate_name: String,
+    pub version: String,
+    pub role: CrateRole,
+    pub active: bool,
+    pub selected_by: SelectedBy,
+    pub dir: String,
+    pub resolved_features: Vec<String>,
+    pub doc_fingerprint: String,
+    pub fingerprint_status: String,
+    #[serde(flatten)]
+    pub counts: StatusCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStatus {
+    pub project_dir: String,
+    pub root_crate_key: String,
+    pub target: TargetConfig,
+    pub crates: Vec<CrateStatus>,
+    pub warnings: Vec<String>,
 }
 
 pub fn manifest_path(project_dir: &Path) -> PathBuf {
@@ -669,18 +719,35 @@ pub fn write_auto(path: &Path, records: &[AutoRecord]) -> Result<(), String> {
 }
 
 pub fn read_manual(path: &Path) -> Result<Vec<ManualRecord>, String> {
+    let scan = parse_manual(path, false)?;
+    Ok(scan.records)
+}
+
+/// Load a shared manual file, counting duplicate-key translation conflicts
+/// instead of failing on them. Structural errors (invalid JSON, missing
+/// fields, blank translation, `source_hash` mismatch) are still errors.
+pub fn scan_manual(path: &Path) -> Result<ManualScan, String> {
+    parse_manual(path, true)
+}
+
+fn parse_manual(path: &Path, allow_conflicts: bool) -> Result<ManualScan, String> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(ManualScan::default());
     }
     let records = read_jsonl::<ManualRecord>(path)?;
     let mut seen: HashMap<(String, String), (usize, ManualRecord)> = HashMap::new();
     let mut out: Vec<ManualRecord> = Vec::new();
+    let mut conflicts = 0usize;
     for (line, record) in records {
         validate_manual_record(&record)
             .map_err(|error| format!("{}:{line}: {error}", path.display()))?;
         let key = (record.item_id.clone(), record.source_hash.clone());
         if let Some((previous_line, previous)) = seen.get(&key) {
             if previous.translation != record.translation {
+                if allow_conflicts {
+                    conflicts += 1;
+                    continue;
+                }
                 return Err(format!(
                     "{}:{line}: manual conflict for item {} / {}: translation differs from line {previous_line}",
                     path.display(),
@@ -693,7 +760,10 @@ pub fn read_manual(path: &Path) -> Result<Vec<ManualRecord>, String> {
         seen.insert(key, (line, record.clone()));
         out.push(record);
     }
-    Ok(out)
+    Ok(ManualScan {
+        records: out,
+        conflicts,
+    })
 }
 
 fn validate_manual_record(record: &ManualRecord) -> Result<(), String> {
@@ -743,6 +813,140 @@ pub fn write_manual(path: &Path, records: &[ManualRecord]) -> Result<(), String>
             .then_with(|| a.source_hash.cmp(&b.source_hash))
     });
     write_jsonl_atomic(path, &sorted)
+}
+
+/// Resolve counts and effective translation availability for a crate from its
+/// current units, its `auto.jsonl` records, and the shared manual records.
+pub fn compute_status_counts(
+    units: &[ProjectUnit],
+    auto: &[AutoRecord],
+    manual: &[ManualRecord],
+    manual_conflicts: usize,
+) -> StatusCounts {
+    let unit_keys: HashSet<(&str, &str)> = units
+        .iter()
+        .map(|unit| (unit.item_id.as_str(), unit.source_hash.as_str()))
+        .collect();
+    let unit_item_ids: HashSet<&str> = units.iter().map(|unit| unit.item_id.as_str()).collect();
+
+    let mut counts = StatusCounts {
+        units: units.len(),
+        manual_conflict: manual_conflicts,
+        ..StatusCounts::default()
+    };
+
+    let mut active_manual_keys: HashSet<(&str, &str)> = HashSet::new();
+    for record in manual {
+        let key = (record.item_id.as_str(), record.source_hash.as_str());
+        if unit_keys.contains(&key) {
+            counts.manual_active += 1;
+            if !record.translation.trim().is_empty() {
+                active_manual_keys.insert(key);
+            }
+        } else if unit_item_ids.contains(record.item_id.as_str()) {
+            counts.manual_stale += 1;
+        } else {
+            counts.manual_obsolete += 1;
+        }
+    }
+
+    let mut auto_ok_keys: HashSet<(&str, &str)> = HashSet::new();
+    for record in auto {
+        let key = (record.item_id.as_str(), record.source_hash.as_str());
+        if !unit_keys.contains(&key) {
+            continue;
+        }
+        match record.status {
+            AutoStatus::Ok if !record.translation.trim().is_empty() => {
+                counts.auto_ok += 1;
+                auto_ok_keys.insert(key);
+            }
+            AutoStatus::Ok => {}
+            AutoStatus::Error => counts.auto_error += 1,
+        }
+    }
+
+    counts.pending = units
+        .iter()
+        .filter(|unit| {
+            let key = (unit.item_id.as_str(), unit.source_hash.as_str());
+            !active_manual_keys.contains(&key) && !auto_ok_keys.contains(&key)
+        })
+        .count();
+    counts
+}
+
+pub fn project_status(project_dir: &Path, include_inactive: bool) -> Result<ProjectStatus, String> {
+    let project_dir = absolute_path(project_dir)?;
+    let manifest = read_manifest(&project_dir)?;
+    let mut warnings = Vec::new();
+    let mut manual_cache: BTreeMap<String, ManualScan> = BTreeMap::new();
+    let mut crates = Vec::new();
+
+    for (key, entry) in &manifest.crates {
+        if !include_inactive && !entry.active {
+            continue;
+        }
+        let units_file = units_path(&project_dir, entry)?;
+        let units_exists = units_file.is_file();
+        let units = if units_exists {
+            read_project_units(&units_file).map_err(|error| format!("crate {key}: {error}"))?
+        } else {
+            Vec::new()
+        };
+        let auto_file = auto_path(&project_dir, entry)?;
+        let auto = read_auto(&auto_file).map_err(|error| format!("crate {key}: {error}"))?;
+
+        if !manual_cache.contains_key(&entry.crate_name) {
+            let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+            let scan = scan_manual(&manual_file)
+                .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
+            if scan.conflicts > 0 {
+                warnings.push(format!(
+                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map",
+                    entry.crate_name,
+                    manual_file.display(),
+                    scan.conflicts
+                ));
+            }
+            manual_cache.insert(entry.crate_name.clone(), scan);
+        }
+        let scan = &manual_cache[&entry.crate_name];
+        let counts = compute_status_counts(&units, &auto, &scan.records, scan.conflicts);
+        let fingerprint_status = if entry.doc_fingerprint.is_empty() {
+            "missing-fingerprint"
+        } else if !units_exists {
+            "missing-units"
+        } else {
+            "ok"
+        };
+        crates.push(CrateStatus {
+            crate_key: key.clone(),
+            crate_name: entry.crate_name.clone(),
+            version: entry.version.clone(),
+            role: entry.role,
+            active: entry.active,
+            selected_by: entry.selected_by,
+            dir: entry.dir.clone(),
+            resolved_features: entry.resolved_features.clone(),
+            doc_fingerprint: entry.doc_fingerprint.clone(),
+            fingerprint_status: fingerprint_status.to_string(),
+            counts,
+        });
+    }
+
+    crates.sort_by(|a, b| {
+        (a.crate_key != manifest.root_crate_key)
+            .cmp(&(b.crate_key != manifest.root_crate_key))
+            .then_with(|| a.crate_key.cmp(&b.crate_key))
+    });
+    Ok(ProjectStatus {
+        project_dir: path_to_stored(&project_dir),
+        root_crate_key: manifest.root_crate_key.clone(),
+        target: manifest.target.clone(),
+        crates,
+        warnings,
+    })
 }
 
 fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<(usize, T)>, String> {
@@ -938,6 +1142,10 @@ pub fn resolve_project_path(project_dir: &Path, stored: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustdoc_types::{
+        Crate as RustdocCrate, ExternalCrate, Id, Item, ItemKind, ItemSummary, Target, Use,
+        Visibility,
+    };
     use serde::Serializer;
     use serde::ser::Error as _;
 
@@ -1018,6 +1226,32 @@ mod tests {
             source: source.to_string(),
             translation: translation.to_string(),
             note: None,
+        }
+    }
+
+    fn auto_ok(item_id: &str, source: &str, translation: &str) -> AutoRecord {
+        AutoRecord {
+            item_id: item_id.to_string(),
+            path: format!("demo::{item_id}"),
+            kind: "function".to_string(),
+            source_hash: source_hash(source),
+            translation: translation.to_string(),
+            status: AutoStatus::Ok,
+            backend: "mock".to_string(),
+            error: None,
+        }
+    }
+
+    fn auto_error(item_id: &str, source: &str) -> AutoRecord {
+        AutoRecord {
+            item_id: item_id.to_string(),
+            path: format!("demo::{item_id}"),
+            kind: "function".to_string(),
+            source_hash: source_hash(source),
+            translation: String::new(),
+            status: AutoStatus::Error,
+            backend: "mock".to_string(),
+            error: Some("boom".to_string()),
         }
     }
 
@@ -1303,5 +1537,259 @@ mod tests {
         assert_eq!(relative_path(&target, &target), PathBuf::from("."));
         let resolved = resolve_project_path(&base, "../Cargo.toml");
         assert_eq!(resolved, target);
+    }
+
+    fn use_item(id: u32, target: Option<u32>, is_glob: bool) -> Item {
+        Item {
+            id: Id(id),
+            crate_id: 0,
+            name: Some("reexport".to_string()),
+            span: None,
+            visibility: Visibility::Public,
+            docs: None,
+            links: HashMap::new(),
+            attrs: Vec::new(),
+            deprecation: None,
+            stability: None,
+            const_stability: None,
+            inner: ItemEnum::Use(Use {
+                source: "extern_crate".to_string(),
+                name: "reexport".to_string(),
+                id: target.map(Id),
+                is_glob,
+            }),
+        }
+    }
+
+    #[test]
+    fn reexport_crates_scans_external_use_paths_and_filters_locals_and_sysroot() {
+        let mut index = HashMap::new();
+        index.insert(Id(1), use_item(1, Some(101), false)); // local crate use
+        index.insert(Id(2), use_item(2, Some(102), false)); // alpha
+        index.insert(Id(3), use_item(3, Some(103), true)); // beta via glob
+        index.insert(Id(4), use_item(4, Some(104), false)); // std (sysroot)
+        index.insert(Id(5), use_item(5, None, false)); // primitive rename, no id
+        index.insert(Id(6), use_item(6, Some(106), false)); // missing path summary
+        index.insert(Id(7), use_item(7, Some(102), false)); // duplicate alpha
+
+        let mut paths = HashMap::new();
+        paths.insert(
+            Id(101),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["demo".to_string(), "local".to_string()],
+                kind: ItemKind::Use,
+            },
+        );
+        for (id, crate_id, path) in [(102, 4, "alpha"), (103, 5, "beta"), (104, 6, "std")] {
+            paths.insert(
+                Id(id),
+                ItemSummary {
+                    crate_id,
+                    path: vec![path.to_string()],
+                    kind: ItemKind::Module,
+                },
+            );
+        }
+        let external_crates = HashMap::from([
+            (
+                4,
+                ExternalCrate {
+                    name: "alpha".to_string(),
+                    html_root_url: None,
+                    path: PathBuf::from("libalpha.rmeta"),
+                },
+            ),
+            (
+                5,
+                ExternalCrate {
+                    name: "beta".to_string(),
+                    html_root_url: None,
+                    path: PathBuf::from("libbeta.rmeta"),
+                },
+            ),
+            (
+                6,
+                ExternalCrate {
+                    name: "std".to_string(),
+                    html_root_url: None,
+                    path: PathBuf::from("libstd.rmeta"),
+                },
+            ),
+        ]);
+        let krate = RustdocCrate {
+            root: Id(0),
+            crate_version: Some("0.1.0".to_string()),
+            includes_private: false,
+            index,
+            paths,
+            external_crates,
+            target: Target {
+                triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_features: Vec::new(),
+            },
+            format_version: 1,
+        };
+        assert_eq!(
+            reexport_crates(&krate),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+    }
+
+    #[test]
+    fn manual_scan_counts_conflicts_and_keeps_first_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manual.jsonl");
+        let first = manual("item-a", "source a", "译文甲");
+        let other = manual("item-b", "source b", "译文乙");
+        let mut conflicting = first.clone();
+        conflicting.translation = "另一译文".to_string();
+        let lines = [
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&conflicting).unwrap(),
+            serde_json::to_string(&other).unwrap(),
+        ];
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let scan = scan_manual(&path).unwrap();
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(scan.records[0], first);
+        assert_eq!(scan.records[1], other);
+        assert_eq!(scan.conflicts, 1);
+        let error = read_manual(&path).unwrap_err();
+        assert!(error.contains("manual conflict"), "{error}");
+
+        // Structural errors remain errors for scan_manual.
+        fs::write(&path, "{\"item_id\":\"incomplete\"}\n").unwrap();
+        assert!(scan_manual(&path).is_err());
+        let mut bad_hash = manual("item-a", "source a", "译文甲");
+        bad_hash.source_hash = source_hash("other source");
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&bad_hash).unwrap()),
+        )
+        .unwrap();
+        let error = scan_manual(&path).unwrap_err();
+        assert!(error.contains("source_hash mismatch"), "{error}");
+    }
+
+    #[test]
+    fn status_counts_classify_manual_auto_pending_and_source_fallback() {
+        let units = vec![
+            unit("item-1", "demo::one", "one"),
+            unit("item-2", "demo::two", "two"),
+            unit("item-3", "demo::three", "three"),
+            unit("item-4", "demo::four", "four"),
+        ];
+        let manual_records = vec![
+            manual("item-1", "one", "人工一"),
+            manual("item-2", "old two", "旧人工二"),
+            manual("gone", "gone source", "旧人工"),
+        ];
+        let auto_records = vec![
+            auto_ok("item-1", "old one", "旧自动一"),
+            auto_ok("item-2", "two", "自动二"),
+            auto_error("item-3", "three"),
+            auto_ok("item-4", "four", "自动四"),
+        ];
+        let counts = compute_status_counts(&units, &auto_records, &manual_records, 2);
+        assert_eq!(
+            counts,
+            StatusCounts {
+                units: 4,
+                auto_ok: 2,
+                auto_error: 1,
+                manual_active: 1,
+                manual_stale: 1,
+                manual_obsolete: 1,
+                manual_conflict: 2,
+                pending: 1,
+            }
+        );
+
+        // When the source reverts to the stale manual record's hash, it becomes
+        // active again without touching the shared manual file.
+        let mut reverted = units;
+        reverted[1].source = "old two".to_string();
+        reverted[1].source_hash = source_hash("old two");
+        let counts = compute_status_counts(&reverted, &auto_records, &manual_records, 0);
+        assert_eq!(counts.manual_active, 2);
+        assert_eq!(counts.manual_stale, 0);
+        assert_eq!(counts.manual_obsolete, 1);
+        assert_eq!(counts.pending, 1);
+    }
+
+    #[test]
+    fn project_status_filters_inactive_and_reports_fingerprints_and_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let mut manifest = manifest_with_entries();
+        {
+            let dep = manifest.crates.get_mut("dep@0.2.0").unwrap();
+            dep.active = false;
+            dep.doc_fingerprint.clear();
+        }
+        write_manifest(&project, &manifest).unwrap();
+
+        let root_entry = manifest.crates["demo@0.1.0"].clone();
+        let root_unit = unit("item-a", "demo::a", "source a");
+        write_project_units(&units_path(&project, &root_entry).unwrap(), &[root_unit]).unwrap();
+        write_auto(
+            &auto_path(&project, &root_entry).unwrap(),
+            &[auto_ok("item-a", "source a", "自动译文")],
+        )
+        .unwrap();
+
+        let active_manual = manual("item-a", "source a", "人工译文");
+        let mut conflicting = active_manual.clone();
+        conflicting.translation = "另一人工译文".to_string();
+        let manual_file = manual_path(&project, "demo").unwrap();
+        fs::create_dir_all(manual_file.parent().unwrap()).unwrap();
+        fs::write(
+            &manual_file,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&active_manual).unwrap(),
+                serde_json::to_string(&conflicting).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let status = project_status(&project, false).unwrap();
+        assert_eq!(status.crates.len(), 1);
+        let root = &status.crates[0];
+        assert_eq!(root.crate_key, "demo@0.1.0");
+        assert_eq!(root.counts.units, 1);
+        assert_eq!(root.counts.auto_ok, 1);
+        assert_eq!(root.counts.manual_active, 1);
+        assert_eq!(root.counts.manual_conflict, 1);
+        assert_eq!(root.counts.pending, 0);
+        assert_eq!(root.fingerprint_status, "ok");
+        assert_eq!(status.warnings.len(), 1);
+        assert!(
+            status.warnings[0].contains("conflicting"),
+            "{:?}",
+            status.warnings
+        );
+
+        let status = project_status(&project, true).unwrap();
+        assert_eq!(status.crates.len(), 2);
+        assert_eq!(status.crates[0].crate_key, "demo@0.1.0");
+        assert!(status.crates[0].active);
+        assert_eq!(status.crates[1].crate_key, "dep@0.2.0");
+        assert!(!status.crates[1].active);
+        assert_eq!(status.crates[1].fingerprint_status, "missing-fingerprint");
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["root_crate_key"], "demo@0.1.0");
+        assert_eq!(json["crates"][0]["manual_active"], 1);
+        assert_eq!(json["crates"][0]["manual_conflict"], 1);
+        assert_eq!(json["crates"][0]["fingerprint_status"], "ok");
+        assert_eq!(json["crates"][1]["active"], false);
+        assert_eq!(
+            json["crates"][1]["fingerprint_status"],
+            "missing-fingerprint"
+        );
     }
 }

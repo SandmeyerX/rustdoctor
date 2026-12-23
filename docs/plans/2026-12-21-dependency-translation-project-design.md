@@ -1,7 +1,7 @@
 # 依赖文档翻译项目设计
 
 日期：2026-12-21
-状态：设计已记录，尚未实现（包含第 15 节归档仓库与 GitHub Actions 方案）
+状态：阶段 0–2 已实现（`project init/sync/status`、auto 重导出发现、增量 diff、跨版本复用与状态统计）；阶段 3+ 待实现（包含第 15 节归档仓库与 GitHub Actions 方案）
 
 ## 1. 目标与边界
 
@@ -255,7 +255,7 @@ argon2 验证数据：`argon2@0.6.0` 101 个单元、`password_hash@0.6.1` 32 �
 - 这是**人工拥有的文件**，自动翻译和 sync 永远不覆盖它；archive/project review 是唯一写入入口。
 - 主键是 `(item_id, source_hash)`。同一 `item_id` 可以有多个不同 `source_hash` 的历史记录；原文改回旧版本时，旧修订会自动重新生效。
 - `source` 是对应原文快照，用于 stale 对比和人工审阅；加载时校验 `sha256(source) == source_hash`，不一致视为数据错误。
-- 加载时按 `(item_id, source_hash)` 检查重复；同 key 完全相同可去重，不同译文视为冲突错误。
+- 加载时按 `(item_id, source_hash)` 检查重复；同 key 完全相同可去重，不同译文视为冲突：严格加载（如 `read_manual`）报错；`project sync/status` 通过 `scan_manual` 统计 `conflict` 数并发出警告，保留首条、跳过冲突项，绝不修改 manual 文件。
 - `note` 可选；文件可手工编辑，但推荐用 `project review set`，避免写错 `item_id` 或 `source_hash`。
 - 存在记录即表示人工认可了这条译文（即使文本恰好与自动译文相同）；需要“确认自动译文”时用 `project review set --accept-auto` 把它复制进 manual。
 
@@ -599,6 +599,8 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 - `project status` 输出计数和 stale/obsolete 统计。
 
 完成标志：argon2 默认 `auto` 精确发现 `password_hash` 和 `phc`；版本号变更时相同 item/hash 的 auto 复用、changed item 重翻、manual stale 可见。
+
+实现记录：`project_deps::{resolve_reexport_dependency, discover_auto_selection}` 完成闭包发现与歧义/缺失处理；`project_sync::{compute_unit_diff, filter_auto_records}` 实现 diff、同目录过滤与跨版本 `status=ok` 复用（更新新 unit 的 `path/kind`，不复制 error）；`project::{scan_manual, compute_status_counts, project_status}` 与 `project status [--json] [--all-crates]` 输出计数、指纹状态与 inactive 历史；集成测试见 `doctor_core/tests/project_stage2.rs` 与 `doctor_cli/tests/project_status.rs`。
 
 ### 阶段 3：项目翻译与单 map
 

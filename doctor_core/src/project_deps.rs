@@ -518,7 +518,7 @@ pub fn select_packages(
         DepMode::None => {}
         DepMode::Auto => {
             return Err(
-                "--deps auto (re-export discovery) is not implemented yet; use --deps all, --deps list --dep <name[@version]>, or --deps none"
+                "--deps auto needs rustdoc re-export inspection; project init/sync orchestrate auto discovery"
                     .to_string(),
             );
         }
@@ -608,6 +608,147 @@ pub fn select_packages(
                     ));
                 }
                 selected.insert(package.id.clone(), SelectedBy::Explicit);
+            }
+        }
+    }
+
+    let mut crates: Vec<SelectedCrate> = selected
+        .into_iter()
+        .map(|(package_id, selected_by)| SelectedCrate {
+            package_id,
+            selected_by,
+        })
+        .collect();
+    crates.sort_by(|a, b| {
+        let pa = graph.packages.get(&a.package_id);
+        let pb = graph.packages.get(&b.package_id);
+        match (pa, pb) {
+            (Some(pa), Some(pb)) => pa
+                .name
+                .cmp(&pb.name)
+                .then_with(|| pa.version.cmp(&pb.version))
+                .then_with(|| pa.id.cmp(&pb.id)),
+            _ => a.package_id.cmp(&b.package_id),
+        }
+    });
+    Ok(Selection {
+        root_id: root_id.to_string(),
+        crates,
+        warnings,
+    })
+}
+
+/// Resolve an external crate name discovered from rustdoc re-exports against
+/// the packages reachable from the root through normal dependency edges.
+///
+/// Matching is by library/proc-macro crate name, excluding the root and the
+/// crate that carried the re-export. Returns `Ok(None)` when no package matches
+/// and an ambiguity error when multiple versions/packages match.
+pub fn resolve_reexport_dependency(
+    graph: &MetadataGraph,
+    reachable: &BTreeSet<String>,
+    root_id: &str,
+    source_id: &str,
+    crate_name: &str,
+) -> Result<Option<String>, String> {
+    if is_sysroot_crate(crate_name) {
+        return Ok(None);
+    }
+    let mut matches: Vec<&PackageInfo> = reachable
+        .iter()
+        .filter(|id| id.as_str() != root_id && id.as_str() != source_id)
+        .filter_map(|id| graph.packages.get(id))
+        .filter(|package| {
+            !is_sysroot_crate(&package.name)
+                && !package.crate_name.as_deref().is_some_and(is_sysroot_crate)
+                && package.crate_name.as_deref() == Some(crate_name)
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].id.clone())),
+        _ => Err(format!(
+            "re-exported dependency {crate_name:?} is ambiguous; candidates: {} (use --deps list --dep {crate_name}@<version> or a full package id)",
+            matches
+                .iter()
+                .map(|package| format!("{} [{}]", package.label(), package.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Run `--deps auto` discovery as a breadth-first traversal over rustdoc
+/// re-export names.
+///
+/// `inspect` is called once per selected package (root first) with the package
+/// id and selection reason, and returns the external crate names re-exported by
+/// that package. Newly discovered packages are matched against the root's
+/// reachable normal dependency graph and queued until the closure is complete.
+/// Cycles/repeated names are ignored through the selected set.
+pub fn discover_auto_selection<F>(
+    graph: &MetadataGraph,
+    root_id: &str,
+    mut inspect: F,
+) -> Result<Selection, String>
+where
+    F: FnMut(&str, SelectedBy) -> Result<Vec<String>, String>,
+{
+    let root = graph
+        .packages
+        .get(root_id)
+        .ok_or_else(|| format!("root package {root_id} is missing from cargo metadata"))?;
+    root.crate_name()?;
+    if !graph.nodes.contains_key(root_id) {
+        return Err(format!(
+            "root package {} is missing from cargo resolve graph",
+            root.label()
+        ));
+    }
+    let reachable = graph.reachable(root_id);
+    let mut warnings = Vec::new();
+    let mut selected: BTreeMap<String, SelectedBy> = BTreeMap::new();
+    selected.insert(root_id.to_string(), SelectedBy::Root);
+    let mut queue = VecDeque::new();
+    queue.push_back(root_id.to_string());
+
+    while let Some(package_id) = queue.pop_front() {
+        let selected_by = selected[&package_id];
+        let package = graph.packages.get(&package_id).ok_or_else(|| {
+            format!("auto-discovered package {package_id} is missing from cargo metadata")
+        })?;
+        let crate_name = package.crate_name()?.to_string();
+        let source_label = format!("{crate_name}@{}", package.version);
+        let reexports = inspect(&package_id, selected_by)?;
+        let mut seen_names = BTreeSet::new();
+        for name in reexports {
+            if !seen_names.insert(name.clone()) {
+                continue;
+            }
+            if is_sysroot_crate(&name) {
+                continue;
+            }
+            match resolve_reexport_dependency(graph, &reachable, root_id, &package_id, &name)
+                .map_err(|error| {
+                    format!("{error} (while resolving re-exports of {source_label})")
+                })?
+            {
+                Some(dep_id) => {
+                    if selected.contains_key(&dep_id) {
+                        continue;
+                    }
+                    selected.insert(dep_id.clone(), SelectedBy::Auto);
+                    queue.push_back(dep_id);
+                }
+                None => warnings.push(format!(
+                    "auto dependency {name:?} re-exported by {source_label} did not match any reachable normal dependency package; skipping (use --deps list --dep {name}@<version> or --deps all to include it)"
+                )),
             }
         }
     }
@@ -1427,7 +1568,7 @@ source = "git+https://example.invalid/repo"
             },
         )
         .unwrap_err();
-        assert!(auto.contains("not implemented"), "{auto}");
+        assert!(auto.contains("auto discovery"), "{auto}");
     }
 
     #[test]
@@ -1660,5 +1801,128 @@ source = "git+https://example.invalid/repo"
         );
         assert_eq!(toml_basic_string("a\"b\tc\nd"), "\"a\\\"b\\tc\\nd\"");
         assert_eq!(toml_basic_string("Cargo.lock"), "\"Cargo.lock\"");
+    }
+
+    #[test]
+    fn resolve_reexport_dependency_uses_reachable_normal_crates_and_filters_sysroot() {
+        let mut graph = parsed_fixture();
+        let root = "path+root#root@0.1.0";
+        let std_id = "sysroot#std@1.0.0".to_string();
+        graph.packages.insert(
+            std_id.clone(),
+            PackageInfo {
+                id: std_id.clone(),
+                name: "std".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("sysroot".to_string()),
+                manifest_path: PathBuf::from("/sysroot/std/Cargo.toml"),
+                crate_name: Some("std".to_string()),
+            },
+        );
+        graph.nodes.insert(std_id.clone(), NodeInfo::default());
+        graph
+            .nodes
+            .get_mut(root)
+            .unwrap()
+            .normal_deps
+            .push(std_id.clone());
+        let reachable = graph.reachable(root);
+
+        assert_eq!(
+            resolve_reexport_dependency(&graph, &reachable, root, root, "lib_helper").unwrap(),
+            Some("registry+test#lib-helper@1.0.0".to_string())
+        );
+        assert_eq!(
+            resolve_reexport_dependency(&graph, &reachable, root, root, "dev_only").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_reexport_dependency(&graph, &reachable, root, root, "std").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_reexport_dependency(&graph, &reachable, root, root, "missing").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_reexport_dependency(&graph, &reachable, root, root, "root").unwrap(),
+            None
+        );
+
+        let ambiguous =
+            resolve_reexport_dependency(&graph, &reachable, root, root, "multi").unwrap_err();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.contains("multi@1.0.0"), "{ambiguous}");
+        assert!(
+            ambiguous.contains("--deps list --dep multi@<version>"),
+            "{ambiguous}"
+        );
+
+        let all = select_packages(
+            &graph,
+            root,
+            &DepsConfig {
+                mode: DepMode::All,
+                explicit: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !ids(&all)
+                .iter()
+                .any(|(package_id, _)| package_id == &std_id),
+            "{:?}",
+            ids(&all)
+        );
+    }
+
+    #[test]
+    fn auto_discovery_follows_reexports_reports_missing_and_rejects_ambiguity() {
+        let graph = parsed_fixture();
+        let root = "path+root#root@0.1.0";
+        let lib_helper = "registry+test#lib-helper@1.0.0";
+        let transitive = "registry+test#transitive@1.0.0";
+
+        let mut inspected = Vec::new();
+        let selection = discover_auto_selection(&graph, root, |package_id, selected_by| {
+            inspected.push((package_id.to_string(), selected_by));
+            Ok(match package_id {
+                "path+root#root@0.1.0" => vec!["lib_helper".to_string(), "std".to_string()],
+                "registry+test#lib-helper@1.0.0" => {
+                    vec!["transitive".to_string(), "ghost".to_string()]
+                }
+                "registry+test#transitive@1.0.0" => vec!["lib_helper".to_string()],
+                _ => Vec::new(),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(
+            inspected,
+            vec![
+                (root.to_string(), SelectedBy::Root),
+                (lib_helper.to_string(), SelectedBy::Auto),
+                (transitive.to_string(), SelectedBy::Auto),
+            ]
+        );
+        assert_eq!(
+            ids(&selection),
+            vec![
+                (lib_helper.to_string(), SelectedBy::Auto),
+                (root.to_string(), SelectedBy::Root),
+                (transitive.to_string(), SelectedBy::Auto),
+            ]
+        );
+        assert_eq!(selection.warnings.len(), 1, "{:?}", selection.warnings);
+        assert!(selection.warnings[0].contains("ghost"));
+        assert!(selection.warnings[0].contains("did not match"));
+
+        let ambiguous = discover_auto_selection(&graph, root, |_, _| Ok(vec!["multi".to_string()]))
+            .unwrap_err();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(
+            ambiguous.contains("while resolving re-exports of root@0.1.0"),
+            "{ambiguous}"
+        );
     }
 }

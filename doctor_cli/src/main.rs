@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use doctor_core::map::TranslationRecord;
-use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored};
+use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored, project_status};
 use doctor_core::project_sync::{SyncReport, TargetOverrides};
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 use doctor_core::{bench, builtin_docs, extract, html, map, md, project_sync, translate};
@@ -526,6 +526,8 @@ const PROJECT_SYNC_BOOL_OPTS: &[&str] = &[
     "all-deps",
     "force",
 ];
+const PROJECT_STATUS_VALUE_OPTS: &[&str] = &["project"];
+const PROJECT_STATUS_BOOL_OPTS: &[&str] = &["json", "all-crates"];
 
 fn cmd_project(args: &[String]) -> Result<(), String> {
     let Some(subcommand) = args.first() else {
@@ -536,12 +538,13 @@ fn cmd_project(args: &[String]) -> Result<(), String> {
     match subcommand.as_str() {
         "init" => cmd_project_init(rest),
         "sync" => cmd_project_sync(rest),
+        "status" => cmd_project_status(rest),
         "help" | "--help" | "-h" => {
             print_project_usage();
             Ok(())
         }
-        "translate" | "status" | "review" | "map" => Err(format!(
-            "project {subcommand} is not implemented yet (stage 1 supports init and sync)"
+        "translate" | "review" | "map" => Err(format!(
+            "project {subcommand} is not implemented yet (stage 2 supports init, sync, and status)"
         )),
         other => Err(format!("unknown project subcommand: {other}")),
     }
@@ -605,6 +608,60 @@ fn cmd_project_sync(args: &[String]) -> Result<(), String> {
     };
     let report = project_sync::sync_project(&project_abs, &overrides, options.has("force"))?;
     print_sync_report("synced", &project_abs, &report);
+    Ok(())
+}
+
+fn cmd_project_status(args: &[String]) -> Result<(), String> {
+    let options = ProjectArgs::parse(args, PROJECT_STATUS_VALUE_OPTS, PROJECT_STATUS_BOOL_OPTS)?;
+    let project = options.require("project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let status = project_status(&project_abs, options.has("all-crates"))?;
+    if options.has("json") {
+        let json = serde_json::to_string_pretty(&status)
+            .map_err(|error| format!("failed to serialize project status: {error}"))?;
+        println!("{json}");
+        return Ok(());
+    }
+    for warning in &status.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!(
+        "project {} (root={}, package={}, deps={})",
+        status.project_dir,
+        status.root_crate_key,
+        status.target.package,
+        status.target.deps.mode.as_str()
+    );
+    for crate_status in &status.crates {
+        let counts = &crate_status.counts;
+        let features = if crate_status.resolved_features.is_empty() {
+            "-".to_string()
+        } else {
+            crate_status.resolved_features.join(",")
+        };
+        let state = if crate_status.active {
+            "active"
+        } else {
+            "inactive"
+        };
+        println!(
+            "  {} ({}@{}): {} units [active={state}, selected_by={}, version={}, features=[{features}], auto ok={}/error={}, manual active={}/stale={}/obsolete={}/conflict={}, pending={}, fingerprint={}]",
+            crate_status.crate_key,
+            crate_status.crate_name,
+            crate_status.version,
+            counts.units,
+            crate_status.selected_by.as_str(),
+            crate_status.version,
+            counts.auto_ok,
+            counts.auto_error,
+            counts.manual_active,
+            counts.manual_stale,
+            counts.manual_obsolete,
+            counts.manual_conflict,
+            counts.pending,
+            crate_status.fingerprint_status,
+        );
+    }
     Ok(())
 }
 
@@ -700,12 +757,23 @@ fn print_sync_report(action: &str, project_dir: &Path, report: &SyncReport) {
             "cached"
         };
         println!(
-            "  {} ({}@{}): {} units [{status}, selected_by={}]",
+            "  {} ({}@{}): {} units [{status}, selected_by={}, diff +{} -{} ~{} ={}, auto ok={}/error={}, manual active={}/stale={}/obsolete={}/conflict={}, pending={}]",
             crate_summary.crate_key,
             crate_summary.crate_name,
             crate_summary.version,
             crate_summary.units,
-            crate_summary.selected_by.as_str()
+            crate_summary.selected_by.as_str(),
+            crate_summary.added,
+            crate_summary.removed,
+            crate_summary.changed,
+            crate_summary.unchanged,
+            crate_summary.auto_ok,
+            crate_summary.auto_error,
+            crate_summary.manual_active,
+            crate_summary.manual_stale,
+            crate_summary.manual_obsolete,
+            crate_summary.manual_conflict,
+            crate_summary.pending,
         );
     }
     let generated = report
@@ -724,7 +792,7 @@ fn print_sync_report(action: &str, project_dir: &Path, report: &SyncReport) {
 
 fn print_project_usage() {
     println!(
-        "rustdoctor project <init|sync> [options]\n\n\
+        "rustdoctor project <init|sync|status> [options]\n\n\
 project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>\n\
   [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...\n\
   [--features <a,b>] [--all-features] [--no-default-features]\n\
@@ -732,7 +800,8 @@ project init --manifest-path <Cargo.toml> --package <package-spec> --out <projec
 project sync --project <project-dir>\n\
   [--manifest-path ...] [--package ...] [--deps ...] [--dep ...] [--no-deps | --all-deps]\n\
   [--features ...] [--all-features] [--no-default-features]\n\
-  [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]\n"
+  [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]\n\n\
+project status --project <project-dir> [--json] [--all-crates]\n"
     );
 }
 
@@ -841,7 +910,7 @@ Commands:\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   check-html --html <html-dir>                       Validate ids, fragments, and links\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
-  project    init|sync ... (see `rustdoctor project --help`)\n\
+  project    init|sync|status ... (see `rustdoctor project --help`)\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\
   mock       prefix each prose line with 【译】\n\

@@ -1,17 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::project::{
-    self, CrateEntry, CrateRole, DepMode, DepsConfig, MANIFEST_FORMAT_VERSION, Manifest,
-    ProjectUnit, SelectedBy, TargetConfig, absolute_path, crates_dir, default_crate_dir,
-    manifest_path, path_to_stored, read_manifest, read_project_units, relative_path,
-    resolve_project_path, validate_dir_name, validate_manifest, validate_target_config,
-    write_manifest, write_project_units,
+    self, AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig,
+    MANIFEST_FORMAT_VERSION, Manifest, ProjectUnit, SelectedBy, TargetConfig, absolute_path,
+    auto_path, compute_status_counts, crates_dir, default_crate_dir, manifest_path, manual_path,
+    path_to_stored, read_auto, read_manifest, read_project_units, relative_path,
+    resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
+    validate_target_config, write_auto, write_manifest, write_project_units,
 };
 use crate::project_deps::{
-    DocFingerprintInput, FeatureMode, MetadataRequest, RustdocGenerateRequest, Selection,
-    assign_crate_keys, compute_doc_fingerprint, find_root_package, generate_rustdoc_json,
-    load_metadata, resolve_host_triple, rustdoc_info, select_packages,
+    DocFingerprintInput, FeatureMode, MetadataGraph, MetadataRequest, PackageInfo,
+    RustdocGenerateRequest, Selection, assign_crate_keys, compute_doc_fingerprint,
+    discover_auto_selection, find_root_package, generate_rustdoc_json, load_metadata,
+    resolve_host_triple, rustdoc_info, select_packages,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,17 @@ pub struct CrateSummary {
     pub selected_by: SelectedBy,
     pub units: usize,
     pub generated: bool,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+    pub auto_ok: usize,
+    pub auto_error: usize,
+    pub manual_active: usize,
+    pub manual_stale: usize,
+    pub manual_obsolete: usize,
+    pub manual_conflict: usize,
+    pub pending: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +217,285 @@ fn apply_overrides(
     Ok(())
 }
 
+const WARNINGS_LIMIT: usize = 200;
+
+enum AutoUnitSource {
+    Cached { entry_key: String },
+    Generated,
+}
+
+struct AutoCrateData {
+    fingerprint: String,
+    units: Vec<ProjectUnit>,
+    reexport_crates: Vec<String>,
+    source: AutoUnitSource,
+}
+
+struct SyncContext<'a> {
+    project_dir: &'a Path,
+    manifest_file: &'a Path,
+    target_dir: &'a Path,
+    target: &'a TargetConfig,
+    graph: &'a MetadataGraph,
+    force: bool,
+    resolved_triple: &'a str,
+    toolchain: Option<&'a str>,
+    rustdoc_override: Option<&'a str>,
+    rustdoc_id: &'a str,
+    root_id: &'a str,
+}
+
+impl<'a> SyncContext<'a> {
+    fn resolved_features_for(&self, package: &PackageInfo) -> Result<&[String], String> {
+        let node = self.graph.nodes.get(&package.id).ok_or_else(|| {
+            format!(
+                "package {} is missing from the cargo resolve graph",
+                package.label()
+            )
+        })?;
+        Ok(&node.features)
+    }
+
+    fn fingerprint_for(
+        &self,
+        package: &PackageInfo,
+        resolved_features: &[String],
+        key: &str,
+    ) -> Result<String, String> {
+        let checksum = self.graph.checksum(&package.id);
+        let is_local_source = package
+            .source
+            .as_deref()
+            .is_none_or(|source| source.starts_with("git+"));
+        let source_root = if is_local_source {
+            package.manifest_path.parent()
+        } else {
+            None
+        };
+        compute_doc_fingerprint(&DocFingerprintInput {
+            package_id: &package.id,
+            source: package.source.as_deref(),
+            checksum,
+            source_root,
+            resolved_features,
+            target_triple: self.resolved_triple,
+            rustdoc_id: self.rustdoc_id,
+        })
+        .map_err(|error| {
+            format!(
+                "failed to compute doc_fingerprint for crate {key} ({}): {error}",
+                package.label()
+            )
+        })
+    }
+
+    fn generate_units(
+        &self,
+        package: &PackageInfo,
+        key: &str,
+        crate_name: &str,
+        resolved_features: &[String],
+    ) -> Result<(Vec<ProjectUnit>, Vec<String>), String> {
+        let is_root = package.id == self.root_id;
+        let krate = generate_rustdoc_json(&RustdocGenerateRequest {
+            manifest_path: self.manifest_file,
+            package_manifest_path: &package.manifest_path,
+            workspace_root: &self.graph.workspace_root,
+            is_workspace_member: self.graph.workspace_members.contains(&package.id),
+            package_id: &package.id,
+            crate_name,
+            version: &package.version,
+            target_triple: self.resolved_triple,
+            target_dir: self.target_dir,
+            toolchain: self.toolchain,
+            rustdoc: self.rustdoc_override,
+            feature_mode: if is_root {
+                FeatureMode::Root {
+                    features: &self.target.features,
+                    all_features: self.target.all_features,
+                    no_default_features: self.target.no_default_features,
+                }
+            } else {
+                FeatureMode::Resolved(resolved_features)
+            },
+        })
+        .map_err(|error| {
+            format!(
+                "failed to generate rustdoc JSON for crate {key} ({}): {error}\nhint: retry with --deps list --dep {}@{} or --deps none to process only the root crate",
+                package.label(),
+                package.name,
+                package.version
+            )
+        })?;
+        let reexport = project::reexport_crates(&krate);
+        let units = project::extract_project_units(&krate, key, crate_name, &package.version);
+        Ok((units, reexport))
+    }
+
+    fn try_reuse_units(
+        &self,
+        key: &str,
+        dir: &str,
+        existing_entry: Option<&CrateEntry>,
+        fingerprint: &str,
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<ProjectUnit>> {
+        if self.force {
+            return None;
+        }
+        let entry = existing_entry?;
+        if entry.doc_fingerprint != fingerprint {
+            return None;
+        }
+        let path = crates_dir(self.project_dir).join(dir).join("units.jsonl");
+        if !path.is_file() {
+            return None;
+        }
+        match read_project_units(&path) {
+            Ok(units) => Some(units),
+            Err(error) => {
+                warnings.push(format!(
+                    "crate {key}: cached units.jsonl is unreadable, regenerating: {error}"
+                ));
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_final_units(
+        &self,
+        package: &PackageInfo,
+        key: &str,
+        crate_name: &str,
+        resolved_features: &[String],
+        fingerprint: &str,
+        existing_entry: Option<&CrateEntry>,
+        dir: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Vec<ProjectUnit>, Vec<String>, bool), String> {
+        if let Some(units) = self.try_reuse_units(key, dir, existing_entry, fingerprint, warnings) {
+            let reexport = existing_entry
+                .map(|entry| entry.reexport_crates.clone())
+                .unwrap_or_default();
+            Ok((units, reexport, false))
+        } else {
+            let (units, reexport) =
+                self.generate_units(package, key, crate_name, resolved_features)?;
+            Ok((units, reexport, true))
+        }
+    }
+}
+
+fn compute_unit_diff(
+    old_units: &[ProjectUnit],
+    new_units: &[ProjectUnit],
+) -> (usize, usize, usize, usize) {
+    let old_by_id: HashMap<&str, &ProjectUnit> = old_units
+        .iter()
+        .map(|unit| (unit.item_id.as_str(), unit))
+        .collect();
+    let new_by_id: HashMap<&str, &ProjectUnit> = new_units
+        .iter()
+        .map(|unit| (unit.item_id.as_str(), unit))
+        .collect();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut changed = 0usize;
+    let mut unchanged = 0usize;
+    for unit in old_units {
+        match new_by_id.get(unit.item_id.as_str()) {
+            Some(new) if new.source_hash == unit.source_hash => unchanged += 1,
+            Some(_) => changed += 1,
+            None => removed += 1,
+        }
+    }
+    for unit in new_units {
+        if !old_by_id.contains_key(unit.item_id.as_str()) {
+            added += 1;
+        }
+    }
+    (added, removed, changed, unchanged)
+}
+
+fn filter_auto_records(
+    project_dir: &Path,
+    existing: Option<&Manifest>,
+    crate_key: &str,
+    crate_name: &str,
+    units: &[ProjectUnit],
+    old_auto: Vec<AutoRecord>,
+    warnings: &mut Vec<String>,
+) -> Vec<AutoRecord> {
+    let unit_keys: HashMap<(&str, &str), ()> = units
+        .iter()
+        .map(|unit| ((unit.item_id.as_str(), unit.source_hash.as_str()), ()))
+        .collect();
+    let mut kept: BTreeMap<(String, String), AutoRecord> = BTreeMap::new();
+    for record in old_auto {
+        if unit_keys.contains_key(&(record.item_id.as_str(), record.source_hash.as_str())) {
+            kept.insert((record.item_id.clone(), record.source_hash.clone()), record);
+        }
+    }
+
+    let missing: Vec<&ProjectUnit> = units
+        .iter()
+        .filter(|unit| !kept.contains_key(&(unit.item_id.clone(), unit.source_hash.clone())))
+        .collect();
+    if missing.is_empty() {
+        return kept.into_values().collect();
+    }
+
+    // New versions/first-time directories may reuse matching ok auto
+    // translations from any other crate_key of the same crate_name (including
+    // inactive historical versions). Only exact (item_id, source_hash) matches
+    // with status=ok and non-empty translation are copied.
+    let mut reusable: HashMap<(String, String), AutoRecord> = HashMap::new();
+    if let Some(manifest) = existing {
+        for (other_key, other_entry) in &manifest.crates {
+            if other_key == crate_key || other_entry.crate_name != crate_name {
+                continue;
+            }
+            let path = match auto_path(project_dir, other_entry) {
+                Ok(path) => path,
+                Err(error) => {
+                    warnings.push(format!(
+                        "crate {crate_key}: skipped auto reuse from crate {other_key}: {error}"
+                    ));
+                    continue;
+                }
+            };
+            if !path.is_file() {
+                continue;
+            }
+            match read_auto(&path) {
+                Ok(records) => {
+                    for record in records {
+                        if record.status == AutoStatus::Ok && !record.translation.trim().is_empty()
+                        {
+                            reusable
+                                .entry((record.item_id.clone(), record.source_hash.clone()))
+                                .or_insert(record);
+                        }
+                    }
+                }
+                Err(error) => warnings.push(format!(
+                    "crate {crate_key}: skipped auto reuse from crate {other_key}: {error}"
+                )),
+            }
+        }
+    }
+    for unit in missing {
+        let key = (unit.item_id.clone(), unit.source_hash.clone());
+        if let Some(mut record) = reusable.remove(&key) {
+            record.path = unit.path.clone();
+            record.kind = unit.kind.clone();
+            kept.insert(key, record);
+        }
+    }
+    kept.into_values().collect()
+}
+
 fn run_sync(
     project_dir: &Path,
     target: TargetConfig,
@@ -241,18 +533,96 @@ fn run_sync(
         toolchain: target.toolchain.clone(),
     })?;
     let root_id = find_root_package(&graph, &target.package)?;
-    let selection = select_packages(&graph, &root_id, &target.deps)?;
-    let warnings_limit = 200;
+    let target_dir = absolute_path(&resolve_project_path(project_dir, &target.target_dir))?;
+    let ctx = SyncContext {
+        project_dir,
+        manifest_file: &manifest_file,
+        target_dir: &target_dir,
+        target: &target,
+        graph: &graph,
+        force,
+        resolved_triple: &resolved_triple,
+        toolchain,
+        rustdoc_override,
+        rustdoc_id: &rustdoc_id,
+        root_id: &root_id,
+    };
+
     let mut warnings = Vec::new();
-    warnings.extend(selection.warnings.iter().cloned());
-    warnings.truncate(warnings_limit);
+    let mut auto_data: HashMap<String, AutoCrateData> = HashMap::new();
+    let selection = if target.deps.mode == DepMode::Auto {
+        let selection = discover_auto_selection(&graph, &root_id, |package_id, _selected_by| {
+            let package = graph
+                .packages
+                .get(package_id)
+                .ok_or_else(|| format!("auto-discovered package {package_id} is missing"))?;
+            let crate_name = package.crate_name()?.to_string();
+            let resolved_features = ctx.resolved_features_for(package)?.to_vec();
+            let provisional_key = format!("{crate_name}@{}", package.version);
+            let fingerprint = ctx.fingerprint_for(package, &resolved_features, &provisional_key)?;
+            let existing_by_package = existing.and_then(|manifest| {
+                manifest
+                    .crates
+                    .iter()
+                    .find(|(_, entry)| entry.package_id == package.id)
+                    .map(|(key, entry)| (key.clone(), entry))
+            });
+            let data = if let Some((entry_key, entry)) = existing_by_package {
+                if let Some(units) = ctx.try_reuse_units(
+                    &provisional_key,
+                    &entry.dir,
+                    Some(entry),
+                    &fingerprint,
+                    &mut warnings,
+                ) {
+                    AutoCrateData {
+                        fingerprint,
+                        units,
+                        reexport_crates: entry.reexport_crates.clone(),
+                        source: AutoUnitSource::Cached { entry_key },
+                    }
+                } else {
+                    let (units, reexport) = ctx.generate_units(
+                        package,
+                        &provisional_key,
+                        &crate_name,
+                        &resolved_features,
+                    )?;
+                    AutoCrateData {
+                        fingerprint,
+                        units,
+                        reexport_crates: reexport,
+                        source: AutoUnitSource::Generated,
+                    }
+                }
+            } else {
+                let (units, reexport) =
+                    ctx.generate_units(package, &provisional_key, &crate_name, &resolved_features)?;
+                AutoCrateData {
+                    fingerprint,
+                    units,
+                    reexport_crates: reexport,
+                    source: AutoUnitSource::Generated,
+                }
+            };
+            let reexports = data.reexport_crates.clone();
+            auto_data.insert(package_id.to_string(), data);
+            Ok(reexports)
+        })?;
+        warnings.extend(selection.warnings.iter().cloned());
+        selection
+    } else {
+        let selection = select_packages(&graph, &root_id, &target.deps)?;
+        warnings.extend(selection.warnings.iter().cloned());
+        selection
+    };
+    warnings.truncate(WARNINGS_LIMIT);
     let keys = assign_crate_keys(&graph, &selection, existing)?;
     let root_key = keys
         .get(&root_id)
         .ok_or_else(|| "internal error: root crate key was not assigned".to_string())?
         .clone();
 
-    let target_dir = absolute_path(&resolve_project_path(project_dir, &target.target_dir))?;
     let mut crates: BTreeMap<String, CrateEntry> = existing
         .map(|manifest| manifest.crates.clone())
         .unwrap_or_default();
@@ -261,7 +631,10 @@ fn run_sync(
     }
 
     let mut summaries = Vec::new();
-    let mut pending_writes: Vec<(String, PathBuf, Vec<ProjectUnit>)> = Vec::new();
+    let mut pending_unit_writes: Vec<(String, PathBuf, Vec<ProjectUnit>)> = Vec::new();
+    let mut pending_auto_writes: Vec<(String, PathBuf, Vec<AutoRecord>)> = Vec::new();
+    let mut manual_cache: BTreeMap<String, crate::project::ManualScan> = BTreeMap::new();
+
     for selected in &selection.crates {
         let package = graph.packages.get(&selected.package_id).ok_or_else(|| {
             format!(
@@ -278,99 +651,117 @@ fn run_sync(
             .map(|entry| entry.dir.clone())
             .unwrap_or_else(|| default_crate_dir(&key));
         validate_dir_name(&dir)?;
-        let node = graph.nodes.get(&selected.package_id).ok_or_else(|| {
-            format!(
-                "package {} is missing from the cargo resolve graph",
-                package.label()
-            )
-        })?;
-        let resolved_features = node.features.clone();
-        let checksum = graph.checksum(&selected.package_id);
-        let is_local_source = package
-            .source
-            .as_deref()
-            .is_none_or(|source| source.starts_with("git+"));
-        let source_root = if is_local_source {
-            package.manifest_path.parent()
-        } else {
-            None
-        };
-        let fingerprint = compute_doc_fingerprint(&DocFingerprintInput {
-            package_id: &package.id,
-            source: package.source.as_deref(),
-            checksum,
-            source_root,
-            resolved_features: &resolved_features,
-            target_triple: &resolved_triple,
-            rustdoc_id: &rustdoc_id,
-        })
-        .map_err(|error| {
-            format!(
-                "failed to compute doc_fingerprint for crate {key} ({}): {error}",
-                package.label()
-            )
-        })?;
-
-        let crate_units_path = crates_dir(project_dir).join(&dir).join("units.jsonl");
-        let mut reused_units: Option<Vec<ProjectUnit>> = None;
-        if !force
-            && let Some(entry) = existing_entry
-            && entry.doc_fingerprint == fingerprint
-            && crate_units_path.is_file()
-        {
-            match read_project_units(&crate_units_path) {
-                Ok(units) => reused_units = Some(units),
-                Err(error) => {
-                    warnings.push(format!(
-                        "crate {key}: cached units.jsonl is unreadable, regenerating: {error}"
-                    ));
-                }
-            }
-        }
-
+        let resolved_features = ctx.resolved_features_for(package)?.to_vec();
         let is_root = package.id == root_id;
-        let (units_len, reexport_crates, generated) = if let Some(units) = reused_units {
-            let reexport = existing_entry
-                .map(|entry| entry.reexport_crates.clone())
-                .unwrap_or_default();
-            (units.len(), reexport, false)
-        } else {
-            let krate = generate_rustdoc_json(&RustdocGenerateRequest {
-                manifest_path: &manifest_file,
-                package_manifest_path: &package.manifest_path,
-                workspace_root: &graph.workspace_root,
-                is_workspace_member: graph.workspace_members.contains(&package.id),
-                package_id: &package.id,
-                crate_name: &crate_name,
-                version: &package.version,
-                target_triple: &resolved_triple,
-                target_dir: &target_dir,
-                toolchain,
-                rustdoc: rustdoc_override,
-                feature_mode: if is_root {
-                    FeatureMode::Root {
-                        features: &target.features,
-                        all_features: target.all_features,
-                        no_default_features: target.no_default_features,
-                    }
-                } else {
-                    FeatureMode::Resolved(&resolved_features)
-                },
-            })
-            .map_err(|error| {
+
+        let (units, reexport_crates, generated, fingerprint) = if target.deps.mode == DepMode::Auto
+        {
+            let data = auto_data.remove(&package.id).ok_or_else(|| {
                 format!(
-                    "failed to generate rustdoc JSON for crate {key} ({}): {error}\nhint: retry with --deps list --dep {}@{} or --deps none to process only the root crate",
-                    package.label(),
-                    package.name,
-                    package.version
+                    "internal error: auto discovery did not prepare package {}",
+                    package.label()
                 )
             })?;
-            let reexport = project::reexport_crates(&krate);
-            let units = project::extract_project_units(&krate, &key, &crate_name, &package.version);
-            let count = units.len();
-            pending_writes.push((key.clone(), crate_units_path.clone(), units));
-            (count, reexport, true)
+            let fingerprint = data.fingerprint;
+            let mut units = data.units;
+            match data.source {
+                AutoUnitSource::Generated => {
+                    for unit in &mut units {
+                        unit.crate_key = key.clone();
+                    }
+                    (units, data.reexport_crates, true, fingerprint)
+                }
+                AutoUnitSource::Cached { entry_key } => {
+                    let valid = entry_key == key
+                        && existing_entry.is_some_and(|entry| {
+                            entry.package_id == package.id
+                                && entry.doc_fingerprint == fingerprint
+                                && crates_dir(project_dir)
+                                    .join(&dir)
+                                    .join("units.jsonl")
+                                    .is_file()
+                        });
+                    if valid {
+                        for unit in &mut units {
+                            unit.crate_key = key.clone();
+                        }
+                        (units, data.reexport_crates, false, fingerprint)
+                    } else {
+                        let (units, reexport) =
+                            ctx.generate_units(package, &key, &crate_name, &resolved_features)?;
+                        (units, reexport, true, fingerprint)
+                    }
+                }
+            }
+        } else {
+            let fingerprint = ctx.fingerprint_for(package, &resolved_features, &key)?;
+            let (units, reexport, generated) = ctx.prepare_final_units(
+                package,
+                &key,
+                &crate_name,
+                &resolved_features,
+                &fingerprint,
+                existing_entry,
+                &dir,
+                &mut warnings,
+            )?;
+            (units, reexport, generated, fingerprint)
         };
+
+        let crate_units_path = crates_dir(project_dir).join(&dir).join("units.jsonl");
+        let old_units = if generated {
+            if crate_units_path.is_file() {
+                match read_project_units(&crate_units_path) {
+                    Ok(units) => units,
+                    Err(error) => {
+                        warnings.push(format!(
+                            "crate {key}: existing units.jsonl is unreadable, treating as empty for diff: {error}"
+                        ));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            units.clone()
+        };
+        let (added, removed, changed, unchanged) = compute_unit_diff(&old_units, &units);
+
+        let crate_auto_path = crates_dir(project_dir).join(&dir).join("auto.jsonl");
+        let old_auto_exists = crate_auto_path.is_file();
+        let old_auto = if old_auto_exists {
+            read_auto(&crate_auto_path)
+                .map_err(|error| format!("crate {key}: failed to read auto.jsonl: {error}"))?
+        } else {
+            Vec::new()
+        };
+        let filtered_auto = filter_auto_records(
+            project_dir,
+            existing,
+            &key,
+            &crate_name,
+            &units,
+            old_auto,
+            &mut warnings,
+        );
+
+        if !manual_cache.contains_key(&crate_name) {
+            let manual_file = manual_path(project_dir, &crate_name)?;
+            let scan = scan_manual(&manual_file)
+                .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
+            if scan.conflicts > 0 {
+                warnings.push(format!(
+                    "crate {crate_name}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map",
+                    manual_file.display(),
+                    scan.conflicts
+                ));
+            }
+            manual_cache.insert(crate_name.clone(), scan);
+        }
+        let scan = &manual_cache[&crate_name];
+        let counts = compute_status_counts(&units, &filtered_auto, &scan.records, scan.conflicts);
+        let units_len = units.len();
 
         let entry = CrateEntry {
             dir: dir.clone(),
@@ -386,7 +777,7 @@ fn run_sync(
             crate_name: crate_name.clone(),
             version: package.version.clone(),
             source: package.source.clone(),
-            resolved_features,
+            resolved_features: resolved_features.clone(),
             target_triple: resolved_triple.clone(),
             rustdoc_version: rustdoc_info.version.clone(),
             doc_fingerprint: fingerprint,
@@ -394,14 +785,31 @@ fn run_sync(
         };
         crates.insert(key.clone(), entry);
         summaries.push(CrateSummary {
-            crate_key: key,
+            crate_key: key.clone(),
             crate_name,
             version: package.version.clone(),
-            dir,
+            dir: dir.clone(),
             selected_by: selected.selected_by,
             units: units_len,
             generated,
+            added,
+            removed,
+            changed,
+            unchanged,
+            auto_ok: counts.auto_ok,
+            auto_error: counts.auto_error,
+            manual_active: counts.manual_active,
+            manual_stale: counts.manual_stale,
+            manual_obsolete: counts.manual_obsolete,
+            manual_conflict: counts.manual_conflict,
+            pending: counts.pending,
         });
+        if generated {
+            pending_unit_writes.push((key.clone(), crate_units_path, units));
+        }
+        if old_auto_exists || !filtered_auto.is_empty() {
+            pending_auto_writes.push((key, crate_auto_path, filtered_auto));
+        }
     }
 
     let manifest = Manifest {
@@ -412,8 +820,16 @@ fn run_sync(
     };
     validate_manifest(&manifest)?;
 
-    for (key, path, units) in &pending_writes {
+    for (key, path, units) in &pending_unit_writes {
         write_project_units(path, units).map_err(|error| {
+            format!(
+                "failed to write {} for crate {key}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    for (key, path, records) in &pending_auto_writes {
+        write_auto(path, records).map_err(|error| {
             format!(
                 "failed to write {} for crate {key}: {error}",
                 path.display()
@@ -427,7 +843,7 @@ fn run_sync(
             .cmp(&(b.crate_key != root_key))
             .then_with(|| a.crate_key.cmp(&b.crate_key))
     });
-    warnings.truncate(warnings_limit);
+    warnings.truncate(WARNINGS_LIMIT);
 
     Ok(SyncReport {
         manifest,
@@ -560,5 +976,169 @@ mod tests {
             resolve_project_path(&project_dir, &target.target_dir),
             target_dir
         );
+    }
+
+    #[test]
+    fn compute_unit_diff_counts_added_removed_changed_and_unchanged() {
+        let old = vec![
+            sync_test_unit("a", "one"),
+            sync_test_unit("b", "two"),
+            sync_test_unit("c", "three"),
+        ];
+        let new = vec![
+            sync_test_unit("a", "one"),
+            sync_test_unit("b", "two changed"),
+            sync_test_unit("d", "four"),
+        ];
+        assert_eq!(compute_unit_diff(&old, &new), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn filter_auto_records_filters_current_keys_and_reuses_ok_from_other_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let old_key = "lib@0.1.0";
+        let old_entry = sync_test_entry(old_key, "lib", old_key);
+        let existing = sync_test_manifest(BTreeMap::from([(old_key.to_string(), old_entry)]));
+
+        let mut old_same = sync_test_auto("same", "same source", AutoStatus::Ok, "old ok");
+        old_same.path = "old_path::same".to_string();
+        old_same.kind = "old_kind".to_string();
+        let old_changed = sync_test_auto("changed", "old source", AutoStatus::Ok, "old changed");
+        let old_matching_error = sync_test_auto("new", "new item source", AutoStatus::Error, "");
+        write_auto(
+            &auto_path(&project, &existing.crates[old_key]).unwrap(),
+            &[old_same, old_changed, old_matching_error],
+        )
+        .unwrap();
+
+        let same = sync_test_unit("same", "same source");
+        let changed_new = sync_test_unit("changed", "new source");
+        let new_item = sync_test_unit("new", "new item source");
+        let units = vec![same.clone(), changed_new.clone(), new_item.clone()];
+        let mut warnings = Vec::new();
+        let filtered = filter_auto_records(
+            &project,
+            Some(&existing),
+            "lib@0.2.0",
+            "lib",
+            &units,
+            Vec::new(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(filtered.len(), 1, "{filtered:?}");
+        assert_eq!(filtered[0].item_id, "same");
+        assert_eq!(filtered[0].source_hash, same.source_hash);
+        assert_eq!(filtered[0].translation, "old ok");
+        assert_eq!(filtered[0].path, same.path);
+        assert_eq!(filtered[0].kind, same.kind);
+
+        // Same-directory filtering keeps current ok/error records and drops
+        // records for changed/removed hashes; errors are never copied across
+        // versions, so the `new` error above stays absent.
+        let same_dir_old = vec![
+            sync_test_auto("same", "same source", AutoStatus::Ok, "new ok"),
+            sync_test_auto("changed", "old source", AutoStatus::Ok, "stale ok"),
+            sync_test_auto("new", "new item source", AutoStatus::Error, ""),
+        ];
+        let filtered = filter_auto_records(
+            &project,
+            Some(&existing),
+            "lib@0.2.0",
+            "lib",
+            &units,
+            same_dir_old,
+            &mut warnings,
+        );
+        assert_eq!(filtered.len(), 2, "{filtered:?}");
+        let same_record = filtered
+            .iter()
+            .find(|record| record.item_id == "same")
+            .unwrap();
+        assert_eq!(same_record.translation, "new ok");
+        let new_record = filtered
+            .iter()
+            .find(|record| record.item_id == "new")
+            .unwrap();
+        assert_eq!(new_record.status, AutoStatus::Error);
+        assert_eq!(new_record.error.as_deref(), Some("boom"));
+        assert!(!filtered.iter().any(|record| record.item_id == "changed"));
+    }
+
+    fn sync_test_unit(item_id: &str, source: &str) -> ProjectUnit {
+        ProjectUnit {
+            item_id: item_id.to_string(),
+            path: format!("demo::{item_id}"),
+            kind: "function".to_string(),
+            signature: format!("fn {item_id}()"),
+            source: source.to_string(),
+            source_hash: crate::hash::source_hash(source),
+            span: None,
+            crate_key: "lib@0.1.0".to_string(),
+            crate_name: "lib".to_string(),
+            crate_version: "0.1.0".to_string(),
+        }
+    }
+
+    fn sync_test_auto(
+        item_id: &str,
+        source: &str,
+        status: AutoStatus,
+        translation: &str,
+    ) -> AutoRecord {
+        AutoRecord {
+            item_id: item_id.to_string(),
+            path: format!("demo::{item_id}"),
+            kind: "function".to_string(),
+            source_hash: crate::hash::source_hash(source),
+            translation: translation.to_string(),
+            status,
+            backend: "mock".to_string(),
+            error: (status == AutoStatus::Error).then(|| "boom".to_string()),
+        }
+    }
+
+    fn sync_test_entry(key: &str, crate_name: &str, dir: &str) -> CrateEntry {
+        let version = key
+            .split_once('@')
+            .map(|(_, version)| version)
+            .unwrap_or("0.1.0");
+        CrateEntry {
+            dir: dir.to_string(),
+            role: CrateRole::Dep,
+            active: false,
+            selected_by: SelectedBy::Auto,
+            package_id: format!("path+{key}"),
+            package_name: crate_name.to_string(),
+            crate_name: crate_name.to_string(),
+            version: version.to_string(),
+            source: None,
+            resolved_features: Vec::new(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustdoc_version: "rustdoc test".to_string(),
+            doc_fingerprint: crate::hash::source_hash("fp"),
+            reexport_crates: Vec::new(),
+        }
+    }
+
+    fn sync_test_manifest(crates: BTreeMap<String, CrateEntry>) -> Manifest {
+        Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            target: TargetConfig {
+                manifest_path: "../Cargo.toml".to_string(),
+                package: "root".to_string(),
+                features: Vec::new(),
+                all_features: false,
+                no_default_features: false,
+                target_triple: None,
+                toolchain: None,
+                rustdoc: None,
+                target_dir: "target".to_string(),
+                deps: DepsConfig::default(),
+            },
+            root_crate_key: "root@0.1.0".to_string(),
+            crates,
+        }
     }
 }
