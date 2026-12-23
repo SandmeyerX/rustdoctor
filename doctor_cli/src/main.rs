@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use doctor_core::map::TranslationRecord;
+use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored};
+use doctor_core::project_sync::{SyncReport, TargetOverrides};
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
-use doctor_core::{bench, builtin_docs, extract, html, map, md, translate};
+use doctor_core::{bench, builtin_docs, extract, html, map, md, project_sync, translate};
 use indicatif::{ProgressBar, ProgressStyle};
 
 fn main() -> ExitCode {
@@ -53,6 +55,10 @@ fn run() -> Result<ExitCode, String> {
             false
         }
         "run" => cmd_run(&args)?,
+        "project" => {
+            cmd_project(&args)?;
+            false
+        }
         "debug" => {
             cmd_debug(&args)?;
             false
@@ -487,6 +493,324 @@ fn cmd_debug(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const PROJECT_INIT_VALUE_OPTS: &[&str] = &[
+    "manifest-path",
+    "package",
+    "out",
+    "deps",
+    "dep",
+    "features",
+    "target",
+    "toolchain",
+    "rustdoc",
+    "target-dir",
+];
+const PROJECT_INIT_BOOL_OPTS: &[&str] =
+    &["all-features", "no-default-features", "no-deps", "all-deps"];
+const PROJECT_SYNC_VALUE_OPTS: &[&str] = &[
+    "project",
+    "manifest-path",
+    "package",
+    "deps",
+    "dep",
+    "features",
+    "target",
+    "toolchain",
+    "rustdoc",
+    "target-dir",
+];
+const PROJECT_SYNC_BOOL_OPTS: &[&str] = &[
+    "all-features",
+    "no-default-features",
+    "no-deps",
+    "all-deps",
+    "force",
+];
+
+fn cmd_project(args: &[String]) -> Result<(), String> {
+    let Some(subcommand) = args.first() else {
+        print_project_usage();
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match subcommand.as_str() {
+        "init" => cmd_project_init(rest),
+        "sync" => cmd_project_sync(rest),
+        "help" | "--help" | "-h" => {
+            print_project_usage();
+            Ok(())
+        }
+        "translate" | "status" | "review" | "map" => Err(format!(
+            "project {subcommand} is not implemented yet (stage 1 supports init and sync)"
+        )),
+        other => Err(format!("unknown project subcommand: {other}")),
+    }
+}
+
+fn cmd_project_init(args: &[String]) -> Result<(), String> {
+    let options = ProjectArgs::parse(args, PROJECT_INIT_VALUE_OPTS, PROJECT_INIT_BOOL_OPTS)?;
+    let manifest_path = options.require("manifest-path")?;
+    let package = options.require("package")?;
+    let out = options.require("out")?;
+    let features = collect_features(&options);
+    let overrides = TargetOverrides {
+        manifest_path: Some(absolute_path(Path::new(&manifest_path))?),
+        package: Some(package),
+        features,
+        all_features: options.has("all-features").then_some(true),
+        no_default_features: options.has("no-default-features").then_some(true),
+        deps: parse_project_deps(&options)?,
+        target_triple: options.get("target").map(str::to_string),
+        toolchain: options.get("toolchain").map(str::to_string),
+        rustdoc: options
+            .get("rustdoc")
+            .map(normalize_rustdoc_option)
+            .transpose()?,
+        target_dir: options
+            .get("target-dir")
+            .map(resolve_target_dir_option)
+            .transpose()?,
+    };
+    let out_abs = absolute_path(Path::new(&out))?;
+    let report = project_sync::init_project(&out_abs, &overrides)?;
+    print_sync_report("initialized", &out_abs, &report);
+    Ok(())
+}
+
+fn cmd_project_sync(args: &[String]) -> Result<(), String> {
+    let options = ProjectArgs::parse(args, PROJECT_SYNC_VALUE_OPTS, PROJECT_SYNC_BOOL_OPTS)?;
+    let project = options.require("project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let features = collect_features(&options);
+    let overrides = TargetOverrides {
+        manifest_path: options
+            .get("manifest-path")
+            .map(|value| absolute_path(Path::new(value)))
+            .transpose()?,
+        package: options.get("package").map(str::to_string),
+        features,
+        all_features: options.has("all-features").then_some(true),
+        no_default_features: options.has("no-default-features").then_some(true),
+        deps: parse_project_deps(&options)?,
+        target_triple: options.get("target").map(str::to_string),
+        toolchain: options.get("toolchain").map(str::to_string),
+        rustdoc: options
+            .get("rustdoc")
+            .map(normalize_rustdoc_option)
+            .transpose()?,
+        target_dir: options
+            .get("target-dir")
+            .map(resolve_target_dir_option)
+            .transpose()?,
+    };
+    let report = project_sync::sync_project(&project_abs, &overrides, options.has("force"))?;
+    print_sync_report("synced", &project_abs, &report);
+    Ok(())
+}
+
+fn collect_features(options: &ProjectArgs) -> Option<Vec<String>> {
+    let values = options.get_all("features");
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.to_vec())
+    }
+}
+
+fn parse_project_deps(options: &ProjectArgs) -> Result<Option<DepsConfig>, String> {
+    let deps_value = options.get("deps");
+    let no_deps = options.has("no-deps");
+    let all_deps = options.has("all-deps");
+    let dep_specs = options.get_all("dep");
+    let mode_count =
+        usize::from(deps_value.is_some()) + usize::from(no_deps) + usize::from(all_deps);
+    if mode_count > 1 {
+        return Err("use only one of --deps, --no-deps, or --all-deps".to_string());
+    }
+    let mode = if let Some(value) = deps_value {
+        Some(DepMode::parse(value)?)
+    } else if no_deps {
+        Some(DepMode::None)
+    } else if all_deps {
+        Some(DepMode::All)
+    } else if !dep_specs.is_empty() {
+        Some(DepMode::List)
+    } else {
+        None
+    };
+    let Some(mode) = mode else {
+        return Ok(None);
+    };
+    if mode == DepMode::List {
+        if dep_specs.is_empty() {
+            return Err("--deps list requires at least one --dep <name[@version]>".to_string());
+        }
+        return Ok(Some(DepsConfig {
+            mode,
+            explicit: dep_specs.to_vec(),
+        }));
+    }
+    if !dep_specs.is_empty() {
+        return Err(format!(
+            "--dep can only be used with --deps list (mode is {})",
+            mode.as_str()
+        ));
+    }
+    Ok(Some(DepsConfig {
+        mode,
+        explicit: Vec::new(),
+    }))
+}
+
+fn normalize_rustdoc_option(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--rustdoc must not be empty".to_string());
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('.')
+        || path.exists()
+    {
+        let absolute = absolute_path(path)?;
+        Ok(path_to_stored(&absolute))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn resolve_target_dir_option(value: &str) -> Result<PathBuf, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--target-dir must not be empty".to_string());
+    }
+    absolute_path(Path::new(trimmed))
+}
+
+fn print_sync_report(action: &str, project_dir: &Path, report: &SyncReport) {
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for crate_summary in &report.crates {
+        let status = if crate_summary.generated {
+            "generated"
+        } else {
+            "cached"
+        };
+        println!(
+            "  {} ({}@{}): {} units [{status}, selected_by={}]",
+            crate_summary.crate_key,
+            crate_summary.crate_name,
+            crate_summary.version,
+            crate_summary.units,
+            crate_summary.selected_by.as_str()
+        );
+    }
+    let generated = report
+        .crates
+        .iter()
+        .filter(|crate_summary| crate_summary.generated)
+        .count();
+    let cached = report.crates.len() - generated;
+    let total_units: usize = report.crates.iter().map(|entry| entry.units).sum();
+    println!(
+        "{action} {} crate(s) ({generated} generated, {cached} cached), {total_units} units -> {}",
+        report.crates.len(),
+        project_dir.join("manifest.json").display()
+    );
+}
+
+fn print_project_usage() {
+    println!(
+        "rustdoctor project <init|sync> [options]\n\n\
+project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>\n\
+  [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...\n\
+  [--features <a,b>] [--all-features] [--no-default-features]\n\
+  [--target <triple>] [--toolchain <toolchain>] [--rustdoc <path>] [--target-dir <dir>]\n\n\
+project sync --project <project-dir>\n\
+  [--manifest-path ...] [--package ...] [--deps ...] [--dep ...] [--no-deps | --all-deps]\n\
+  [--features ...] [--all-features] [--no-default-features]\n\
+  [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]\n"
+    );
+}
+
+struct ProjectArgs {
+    values: HashMap<String, Vec<String>>,
+    flags: HashSet<String>,
+}
+
+impl ProjectArgs {
+    fn parse(args: &[String], value_opts: &[&str], bool_opts: &[&str]) -> Result<Self, String> {
+        let mut values: HashMap<String, Vec<String>> = HashMap::new();
+        let mut flags = HashSet::new();
+        let mut index = 0;
+        while index < args.len() {
+            let arg = &args[index];
+            let Some(body) = arg.strip_prefix("--") else {
+                return Err(format!("unexpected argument: {arg}"));
+            };
+            if let Some((name, value)) = body.split_once('=') {
+                if !value_opts.contains(&name) {
+                    if bool_opts.contains(&name) {
+                        return Err(format!("--{name} does not take a value"));
+                    }
+                    return Err(format!("unknown option --{name}"));
+                }
+                values
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(value.to_string());
+                index += 1;
+                continue;
+            }
+            if bool_opts.contains(&body) {
+                flags.insert(body.to_string());
+                index += 1;
+                continue;
+            }
+            if value_opts.contains(&body) {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(format!("missing value for --{body}"));
+                };
+                if value.starts_with("--") {
+                    return Err(format!("missing value for --{body}"));
+                }
+                values
+                    .entry(body.to_string())
+                    .or_default()
+                    .push(value.clone());
+                index += 2;
+                continue;
+            }
+            return Err(format!("unknown option --{body}"));
+        }
+        Ok(Self { values, flags })
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.values
+            .get(name)
+            .and_then(|values| values.last())
+            .map(String::as_str)
+    }
+
+    fn get_all(&self, name: &str) -> &[String] {
+        self.values.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+
+    fn require(&self, name: &str) -> Result<String, String> {
+        self.get(name)
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing --{name}"))
+    }
+}
+
 fn load_json(path: &str) -> Result<rustdoc_types::Crate, String> {
     let data = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     serde_json::from_slice(&data).map_err(|error| format!("{path}: {error}"))
@@ -517,6 +841,7 @@ Commands:\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   check-html --html <html-dir>                       Validate ids, fragments, and links\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
+  project    init|sync ... (see `rustdoctor project --help`)\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\
   mock       prefix each prose line with 【译】\n\

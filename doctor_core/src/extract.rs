@@ -20,14 +20,22 @@ pub struct Unit {
     pub crate_version: Option<String>,
 }
 
-pub fn extract(krate: &Crate) -> Vec<Unit> {
-    let crate_name = krate
-        .index
-        .get(&krate.root)
-        .and_then(|item| item.name.clone())
-        .unwrap_or_default();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DocEntry {
+    pub path: String,
+    pub kind: String,
+    pub signature: String,
+    pub source: String,
+    pub span: Option<String>,
+}
+
+/// Extract documented items without assigning an identity.
+///
+/// The legacy `extract` flow uses `stable_id([path, kind, source])`; the
+/// project flow assigns `item_id`/`source_hash` from the returned entries.
+pub(crate) fn extract_docs(krate: &Crate) -> Vec<DocEntry> {
     let parents = parent_map(krate);
-    let mut units = Vec::new();
+    let mut docs = Vec::new();
     for (id, item) in &krate.index {
         let Some(source) = &item.docs else {
             continue;
@@ -46,20 +54,43 @@ pub fn extract(krate: &Crate) -> Vec<Unit> {
                 span.begin.1
             )
         });
-        let unit_id = stable_id(&[&path, &kind, source]);
-        units.push(Unit {
-            id: unit_id,
+        docs.push(DocEntry {
             path,
             kind,
             signature,
             source: source.clone(),
             span,
+        });
+    }
+    docs
+}
+
+pub fn extract(krate: &Crate) -> Vec<Unit> {
+    let crate_name = root_crate_name(krate);
+    let mut units = Vec::new();
+    for entry in extract_docs(krate) {
+        let unit_id = stable_id(&[&entry.path, &entry.kind, &entry.source]);
+        units.push(Unit {
+            id: unit_id,
+            path: entry.path,
+            kind: entry.kind,
+            signature: entry.signature,
+            source: entry.source,
+            span: entry.span,
             crate_name: crate_name.clone(),
             crate_version: krate.crate_version.clone(),
         });
     }
     units.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
     units
+}
+
+pub(crate) fn root_crate_name(krate: &Crate) -> String {
+    krate
+        .index
+        .get(&krate.root)
+        .and_then(|item| item.name.clone())
+        .unwrap_or_default()
 }
 
 fn parent_map(krate: &Crate) -> HashMap<Id, Id> {

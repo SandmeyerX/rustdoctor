@@ -5,5 +5,8 @@ pub mod hash;
 pub mod html;
 pub mod map;
 pub mod md;
+pub mod project;
+pub mod project_deps;
+pub mod project_sync;
 pub mod rustcode;
 pub mod translate;
