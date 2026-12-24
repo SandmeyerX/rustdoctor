@@ -9,7 +9,11 @@ use std::time::Duration;
 
 use doctor_core::map::TranslationRecord;
 use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored, project_status};
+use doctor_core::project_map::{ProjectMapOptions, map_project};
 use doctor_core::project_sync::{SyncReport, TargetOverrides};
+use doctor_core::project_translate::{
+    ProjectTranslateOptions, TranslateProgress, translate_project_with,
+};
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 use doctor_core::{bench, builtin_docs, extract, html, map, md, project_sync, translate};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -55,10 +59,7 @@ fn run() -> Result<ExitCode, String> {
             false
         }
         "run" => cmd_run(&args)?,
-        "project" => {
-            cmd_project(&args)?;
-            false
-        }
+        "project" => cmd_project(&args)?,
         "debug" => {
             cmd_debug(&args)?;
             false
@@ -528,24 +529,55 @@ const PROJECT_SYNC_BOOL_OPTS: &[&str] = &[
 ];
 const PROJECT_STATUS_VALUE_OPTS: &[&str] = &["project"];
 const PROJECT_STATUS_BOOL_OPTS: &[&str] = &["json", "all-crates"];
+const PROJECT_TRANSLATE_VALUE_OPTS: &[&str] = &[
+    "project",
+    "backend",
+    "crate",
+    "limit",
+    "max-chars",
+    "endpoint",
+    "model",
+    "api-key",
+    "temperature",
+    "max-tokens",
+    "prefix",
+];
+const PROJECT_TRANSLATE_BOOL_OPTS: &[&str] = &["force"];
+const PROJECT_MAP_VALUE_OPTS: &[&str] = &["project", "out"];
+const PROJECT_MAP_BOOL_OPTS: &[&str] = &["strict"];
 
-fn cmd_project(args: &[String]) -> Result<(), String> {
+fn cmd_project(args: &[String]) -> Result<bool, String> {
     let Some(subcommand) = args.first() else {
         print_project_usage();
-        return Ok(());
+        return Ok(false);
     };
     let rest = &args[1..];
     match subcommand.as_str() {
-        "init" => cmd_project_init(rest),
-        "sync" => cmd_project_sync(rest),
-        "status" => cmd_project_status(rest),
+        "init" => {
+            cmd_project_init(rest)?;
+            Ok(false)
+        }
+        "sync" => {
+            cmd_project_sync(rest)?;
+            Ok(false)
+        }
+        "translate" => cmd_project_translate(rest),
+        "status" => {
+            cmd_project_status(rest)?;
+            Ok(false)
+        }
+        "map" => {
+            cmd_project_map(rest)?;
+            Ok(false)
+        }
+        "review" => Err(
+            "project review is not implemented yet (stage 3 supports init, sync, translate, status, and map)"
+                .to_string(),
+        ),
         "help" | "--help" | "-h" => {
             print_project_usage();
-            Ok(())
+            Ok(false)
         }
-        "translate" | "review" | "map" => Err(format!(
-            "project {subcommand} is not implemented yet (stage 2 supports init, sync, and status)"
-        )),
         other => Err(format!("unknown project subcommand: {other}")),
     }
 }
@@ -662,6 +694,194 @@ fn cmd_project_status(args: &[String]) -> Result<(), String> {
             crate_status.fingerprint_status,
         );
     }
+    Ok(())
+}
+
+fn install_interrupt_handler() -> Arc<AtomicBool> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&interrupted);
+    if let Err(error) = ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::SeqCst) {
+            // Second Ctrl+C: leave immediately. Completed records are in the journal.
+            std::process::exit(130);
+        }
+    }) {
+        eprintln!("warning: failed to install Ctrl+C handler: {error}");
+    }
+    interrupted
+}
+
+fn cmd_project_translate(args: &[String]) -> Result<bool, String> {
+    let options = ProjectArgs::parse(
+        args,
+        PROJECT_TRANSLATE_VALUE_OPTS,
+        PROJECT_TRANSLATE_BOOL_OPTS,
+    )?;
+    let project = options.require("project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let backend = options.require("backend")?;
+    let translator: Box<dyn Translator> = match backend.as_str() {
+        "mock" => Box::new(MockTranslator {
+            prefix: options.get("prefix").unwrap_or("【译】").to_string(),
+        }),
+        "openai" => Box::new(OpenAiTranslator {
+            endpoint: options
+                .get("endpoint")
+                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
+                .to_string(),
+            model: options.get("model").unwrap_or("local").to_string(),
+            api_key: options
+                .get("api-key")
+                .map(str::to_string)
+                .or_else(|| env::var("OPENAI_API_KEY").ok()),
+            temperature: options
+                .get("temperature")
+                .unwrap_or("0.2")
+                .parse()
+                .map_err(|_| "invalid --temperature".to_string())?,
+            max_tokens: options
+                .get("max-tokens")
+                .unwrap_or("4096")
+                .parse()
+                .map_err(|_| "invalid --max-tokens".to_string())?,
+        }),
+        "hy2-mt" => Box::new(HyMT2Translator {
+            endpoint: options
+                .get("endpoint")
+                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
+                .to_string(),
+            api_key: options
+                .get("api-key")
+                .map(str::to_string)
+                .or_else(|| env::var("OPENAI_API_KEY").ok()),
+        }),
+        other => {
+            return Err(format!(
+                "unknown backend: {other} (expected mock|openai|hy2-mt)"
+            ));
+        }
+    };
+    let max_chars: usize = options
+        .get("max-chars")
+        .unwrap_or("6000")
+        .parse()
+        .map_err(|_| "invalid --max-chars".to_string())?;
+    let limit: Option<usize> = options
+        .get("limit")
+        .map(|value| value.parse().map_err(|_| "invalid --limit".to_string()))
+        .transpose()?;
+    let translate_options = ProjectTranslateOptions {
+        crate_specs: options.get_all("crate").to_vec(),
+        force: options.has("force"),
+        limit,
+        max_chars,
+    };
+
+    let progress = ProgressBar::new(0);
+    progress.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {wide_msg}",
+        )
+        .map_err(|error| format!("invalid progress template: {error}"))?
+        .progress_chars("=>-"),
+    );
+    progress.enable_steady_tick(Duration::from_millis(200));
+    let interrupted = install_interrupt_handler();
+    let report = {
+        let progress_ref = &progress;
+        translate_project_with(
+            &project_abs,
+            &translate_options,
+            &backend,
+            translator.as_ref(),
+            interrupted.as_ref(),
+            &mut |state: &TranslateProgress| {
+                progress_ref.set_length(state.total as u64);
+                progress_ref.set_position(state.processed as u64);
+                if !state.crate_key.is_empty() || !state.path.is_empty() {
+                    progress_ref.set_message(format!("{} {}", state.crate_key, state.path));
+                }
+            },
+        )?
+    };
+
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for summary in &report.crates {
+        println!(
+            "  {} ({}@{}): {} units [translated={}, failed={}, reused existing={}, reused source={}, manual skipped={}, limit deferred={}, records={}]",
+            summary.crate_key,
+            summary.crate_name,
+            summary.version,
+            summary.units,
+            summary.translated,
+            summary.failed,
+            summary.reused_existing,
+            summary.reused_source,
+            summary.skipped_manual,
+            summary.deferred_limit,
+            summary.updated_records,
+        );
+    }
+    if report.interrupted {
+        progress.abandon_with_message(format!("interrupted ({} saved)", report.written));
+        println!(
+            "interrupted; saved {} completed translation record(s) -> {}",
+            report.written,
+            project_abs.display()
+        );
+        return Ok(true);
+    }
+    progress.finish_with_message("done");
+    println!(
+        "translated {} crate(s): {} new ok, {} failed, {} model call(s), {} reused existing, {} reused source, {} skipped manual, {} deferred by limit; {} auto record(s) written",
+        report.crates.len(),
+        report.translated,
+        report.failed,
+        report.model_calls,
+        report.reused_existing,
+        report.reused_source,
+        report.skipped_manual,
+        report.deferred_limit,
+        report.written,
+    );
+    Ok(false)
+}
+
+fn cmd_project_map(args: &[String]) -> Result<(), String> {
+    let options = ProjectArgs::parse(args, PROJECT_MAP_VALUE_OPTS, PROJECT_MAP_BOOL_OPTS)?;
+    let project = options.require("project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let out = options
+        .get("out")
+        .map(|value| absolute_path(Path::new(value)))
+        .transpose()?;
+    let report = map_project(
+        &project_abs,
+        &ProjectMapOptions {
+            out,
+            strict: options.has("strict"),
+        },
+    )?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!(
+        "project map: {} entries, {} participating crate(s), {} active unit(s), manual coverage={} unit(s)/{} entry(ies), conflicts: {} manual override(s)/{} auto resolved, skipped={} unit(s), empty-source ignored={}, stale manual={}, obsolete manual={} -> {}",
+        report.entries,
+        report.crates,
+        report.units,
+        report.manual_units,
+        report.manual_entries,
+        report.manual_overrides,
+        report.auto_conflicts,
+        report.skipped_units,
+        report.empty_source_units,
+        report.stale_manual,
+        report.obsolete_manual,
+        report.out_path.display(),
+    );
     Ok(())
 }
 
@@ -792,7 +1012,7 @@ fn print_sync_report(action: &str, project_dir: &Path, report: &SyncReport) {
 
 fn print_project_usage() {
     println!(
-        "rustdoctor project <init|sync|status> [options]\n\n\
+        "rustdoctor project <init|sync|translate|status|map> [options]\n\n\
 project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>\n\
   [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...\n\
   [--features <a,b>] [--all-features] [--no-default-features]\n\
@@ -801,7 +1021,12 @@ project sync --project <project-dir>\n\
   [--manifest-path ...] [--package ...] [--deps ...] [--dep ...] [--no-deps | --all-deps]\n\
   [--features ...] [--all-features] [--no-default-features]\n\
   [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]\n\n\
-project status --project <project-dir> [--json] [--all-crates]\n"
+project translate --project <project-dir> --backend mock|openai|hy2-mt\n\
+  [--crate <name[@version]|crate_key>]... [--force] [--limit N] [--max-chars 6000]\n\
+  [--endpoint <url>] [--model <name>] [--api-key <key>]\n\
+  [--temperature <f>] [--max-tokens <n>] [--prefix <text>]\n\n\
+project status --project <project-dir> [--json] [--all-crates]\n\n\
+project map --project <project-dir> [--out <map.json>] [--strict]\n"
     );
 }
 
@@ -910,7 +1135,7 @@ Commands:\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   check-html --html <html-dir>                       Validate ids, fragments, and links\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
-  project    init|sync|status ... (see `rustdoctor project --help`)\n\
+  project    init|sync|translate|status|map ... (see `rustdoctor project --help`)\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\
   mock       prefix each prose line with 【译】\n\

@@ -142,10 +142,8 @@ fn main() {
             ))),
             ..Default::default()
         };
-        app.open_window(win_opt, |_win, app| {
-            app.new(|_ctx| RustDoctor::default())
-        })
-        .unwrap();
+        app.open_window(win_opt, |_win, app| app.new(|_ctx| RustDoctor::default()))
+            .unwrap();
     });
 }
 

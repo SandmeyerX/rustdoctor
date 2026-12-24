@@ -7,6 +7,8 @@ pub mod map;
 pub mod md;
 pub mod project;
 pub mod project_deps;
+pub mod project_map;
 pub mod project_sync;
+pub mod project_translate;
 pub mod rustcode;
 pub mod translate;

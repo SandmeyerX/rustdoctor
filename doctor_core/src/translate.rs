@@ -251,6 +251,9 @@ fn prefix_line(line: &str, prefix: &str) -> String {
             break;
         }
     }
+    if trimmed[marker_len..].trim().is_empty() {
+        return line.to_string();
+    }
     format!(
         "{indent}{}{prefix}{}",
         &trimmed[..marker_len],
@@ -511,6 +514,22 @@ mod tests {
         )
         .expect("translation succeeds");
         assert_eq!(translated, source);
+    }
+
+    #[test]
+    fn mock_translation_preserves_blank_blockquote_list_separators() {
+        let source = "Before.\n\n> Lead:\n>\n> - first item that wraps onto\n>   a continuation line.\n>\n> After.\n";
+        let translated = translate_unit(
+            &MockTranslator {
+                prefix: "译 ".to_string(),
+            },
+            &unit(source),
+            6000,
+        )
+        .expect("blockquote list translation succeeds");
+        assert!(translated.contains("\n>\n"), "{translated}");
+        assert!(translated.contains("> - 译 first item"), "{translated}");
+        assert!(translated.contains(">   译 a continuation"), "{translated}");
     }
 
     #[test]

@@ -570,6 +570,109 @@ pub fn write_manifest(project_dir: &Path, manifest: &Manifest) -> Result<(), Str
     })
 }
 
+/// Write any serializable value as pretty JSON with a trailing newline using
+/// an atomic replacement of the destination file.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    write_atomic_with(path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, value)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|error| format!("{}: {error}", path.display()))
+    })
+}
+
+/// Resolve `--crate` selectors against active project crates.
+///
+/// With no selectors, every active crate is returned. Each selector may be a
+/// full `crate_key` or a crate name; a crate name that matches multiple active
+/// versions is rejected as ambiguous. Results are sorted with the root crate
+/// first and then by crate key.
+pub fn select_active_crates(
+    manifest: &Manifest,
+    selectors: &[String],
+) -> Result<Vec<String>, String> {
+    let mut selected = BTreeSet::new();
+    if selectors.is_empty() {
+        selected.extend(
+            manifest
+                .crates
+                .iter()
+                .filter(|(_, entry)| entry.active)
+                .map(|(key, _)| key.clone()),
+        );
+    } else {
+        for raw in selectors {
+            let selector = raw.trim();
+            if selector.is_empty() {
+                return Err("--crate spec must not be empty".to_string());
+            }
+            if let Some((key, entry)) = manifest.crates.get_key_value(selector) {
+                if !entry.active {
+                    return Err(format!(
+                        "crate {key} is inactive in this project; re-enable and sync it before selecting it"
+                    ));
+                }
+                selected.insert(key.clone());
+                continue;
+            }
+
+            let all_matches: Vec<(&String, &CrateEntry)> = manifest
+                .crates
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.crate_name == selector
+                        || format!("{}@{}", entry.crate_name, entry.version) == selector
+                })
+                .collect();
+            let active_matches: Vec<(&String, &CrateEntry)> = all_matches
+                .iter()
+                .copied()
+                .filter(|(_, entry)| entry.active)
+                .collect();
+            if active_matches.len() == 1 {
+                selected.insert(active_matches[0].0.clone());
+            } else if active_matches.len() > 1 {
+                let keys: Vec<&str> = active_matches.iter().map(|(key, _)| key.as_str()).collect();
+                return Err(format!(
+                    "ambiguous crate selector {selector:?}: matches {}; use a crate_key or name@version",
+                    keys.join(", ")
+                ));
+            } else if !all_matches.is_empty() {
+                let keys: Vec<&str> = all_matches.iter().map(|(key, _)| key.as_str()).collect();
+                return Err(format!(
+                    "crate selector {selector:?} only matches inactive crate(s): {}; re-enable and sync first",
+                    keys.join(", ")
+                ));
+            } else {
+                let active: Vec<&str> = manifest
+                    .crates
+                    .iter()
+                    .filter(|(_, entry)| entry.active)
+                    .map(|(key, _)| key.as_str())
+                    .collect();
+                return Err(format!(
+                    "unknown crate selector {selector:?}; active crates: {}",
+                    if active.is_empty() {
+                        "-".to_string()
+                    } else {
+                        active.join(", ")
+                    }
+                ));
+            }
+        }
+    }
+
+    let root_key = manifest.root_crate_key.as_str();
+    let mut keys: Vec<String> = selected.into_iter().collect();
+    keys.sort_by(|left, right| {
+        (left.as_str() != root_key)
+            .cmp(&(right.as_str() != root_key))
+            .then_with(|| left.cmp(right))
+    });
+    Ok(keys)
+}
+
 pub fn read_project_units(path: &Path) -> Result<Vec<ProjectUnit>, String> {
     let records = read_jsonl::<ProjectUnit>(path)?;
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -655,7 +758,7 @@ pub fn read_auto(path: &Path) -> Result<Vec<AutoRecord>, String> {
     Ok(out)
 }
 
-fn validate_auto_record(record: &AutoRecord) -> Result<(), String> {
+pub(crate) fn validate_auto_record(record: &AutoRecord) -> Result<(), String> {
     if record.item_id.trim().is_empty()
         || record.path.trim().is_empty()
         || record.kind.trim().is_empty()

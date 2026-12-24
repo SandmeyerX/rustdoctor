@@ -1,7 +1,7 @@
 # 依赖文档翻译项目设计
 
 日期：2026-12-21
-状态：阶段 0–2 已实现（`project init/sync/status`、auto 重导出发现、增量 diff、跨版本复用与状态统计）；阶段 3+ 待实现（包含第 15 节归档仓库与 GitHub Actions 方案）
+状态：阶段 0–3 已实现（`project init/sync/status/translate/map`、auto 重导出发现、增量 diff、跨版本复用、状态统计、多 crate 翻译与单 map 合成）；阶段 4+ 待实现（`project review`、第 15 节归档仓库与 GitHub Actions 方案）
 
 ## 1. 目标与边界
 
@@ -609,6 +609,10 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 - 验证单 map 能被现有 patched rustdoc 消费，`check-html` 无回归。
 
 完成标志：argon2 全流程用 mock/hy2-mt 跑通；228/228 单元都有有效记录；重复 translate 不重复调用模型；切换 backend + `--force` 不改变 manual 文件。
+
+实现记录：`project_translate::{translate_project_with}` 实现 active crate 选择、manual 跳过、pending 队列与 root/字典序排序、`--limit` 新模型调用额度、运行内完整 source 缓存（连同被过滤 crate 的已有 active auto 播种）、错误记录与重试、逐条 append/flush/sync 的 `.translate-journal.jsonl` 日志及正常结束/中断/崩溃恢复后的原子 auto 合并；`project_map::{map_project}` 实现有效译文解析、manual 覆盖与 manual 冲突报错、auto 冲突确定性优先级、`--strict`（含 stale manual 与 pending）及原子写 map；`project::{write_json_atomic, select_active_crates}` 提供共享原子 JSON 写入和 active crate 选择，CLI `project translate/map` 接入进度条与 Ctrl+C 后退出码 130；`MockTranslator::prefix_line` 修复空白引用行被加前缀的问题以支持真实 rustdoc 文档。测试见 `doctor_core/tests/project_stage3.rs`（14 项）、`doctor_cli/tests/project_stage3.rs`（4 项）及 `doctor_cli/tests/project_status.rs` 更新。
+
+验收实测（argon2，mock 与本地 fake OpenAI 兼容端点模拟 hy2-mt）：首轮 `project translate --backend mock` 3 个 crate 共 228 个 active unit 全部写出有效 ok 记录（208 次新模型调用、20 次 source 复用）；重复执行 0 次模型调用、228 条 existing 复用、0 条改写；在复制项目加入人工修订后分别执行 `--backend mock --force` 与 `--backend hy2-mt --force`（本地 fake endpoint 返回原文），两次均 228/228 有效且 `manual/argon2.jsonl` 字节不变（hy2-mt 重写 227 条 auto，被 manual 覆盖的 1 条 auto 保留原记录，manual 独立生效），`project map --strict` 输出 208 条 map；`project map` 生成的 `translations.map.json` 赋给 `RUSTDOCTOR_TRANSLATIONS` 后由 patched rustdoc 生成 argon2 文档，`check-html` 检查 46 个 HTML 文件、4504 个链接，0 issue；`cargo test --workspace --no-fail-fast` 与 `cargo fmt --all -- --check` 全部通过。
 
 ### 阶段 4：人工审阅与工程化收尾
 

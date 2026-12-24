@@ -194,10 +194,35 @@ fn project_status_cli_reports_counts_json_and_all_crates() {
     let output = run_cli(&["project", "translate", "--project", &project_arg]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing --backend"), "{stderr}");
+
+    let output = run_cli(&[
+        "project",
+        "translate",
+        "--project",
+        &project_arg,
+        "--backend",
+        "mock",
+    ]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("translated 1 crate(s)"), "{text}");
+    assert!(text.contains("demo@0.1.0"), "{text}");
+
+    let output = run_cli(&["project", "map", "--project", &project_arg, "--strict"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("project map: 1 entries"), "{text}");
+    assert!(text.contains("1 participating crate(s)"), "{text}");
     assert!(
-        stderr.contains("project translate is not implemented"),
-        "{stderr}"
+        project.join("translations.map.json").is_file(),
+        "default map output missing"
     );
+
+    let output = run_cli(&["project", "review", "--project", &project_arg]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not implemented"), "{stderr}");
 
     let _ = fs::remove_dir_all(&project);
 }
