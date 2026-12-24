@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -7,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Args, Parser, Subcommand};
 use doctor_core::map::TranslationRecord;
 use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored, project_status};
 use doctor_core::project_map::{ProjectMapOptions, map_project};
@@ -17,6 +20,393 @@ use doctor_core::project_translate::{
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
 use doctor_core::{bench, builtin_docs, extract, html, map, md, project_sync, translate};
 use indicatif::{ProgressBar, ProgressStyle};
+
+const DEFAULT_BACKEND: &str = "mock";
+const DEFAULT_EDITION: &str = "2021";
+const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const DEFAULT_MODEL: &str = "local";
+const DEFAULT_TEMPERATURE: &str = "0.2";
+const DEFAULT_MAX_TOKENS: &str = "4096";
+const DEFAULT_MAX_CHARS: &str = "6000";
+const DEFAULT_PREFIX: &str = "【译】";
+
+const TOP_LEVEL_AFTER_HELP: &str = "\
+Backends:
+  mock       prefix each prose line with 【译】
+  openai     POST to an OpenAI-compatible /v1/chat/completions endpoint
+  hy2-mt     POST to a Hy-MT compatible /v1/chat/completions endpoint
+
+Interrupt:
+  Ctrl+C finishes the current item, saves completed translations, and exits with code 130.
+  Press Ctrl+C again to exit immediately.";
+
+const PROJECT_USAGE: &str = "\
+rustdoctor project <init|sync|translate|status|map> [options]
+
+project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>
+  [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...
+  [--features <a,b>] [--all-features] [--no-default-features]
+  [--target <triple>] [--toolchain <toolchain>] [--rustdoc <path>] [--target-dir <dir>]
+
+project sync --project <project-dir>
+  [--manifest-path ...] [--package ...] [--deps ...] [--dep ...] [--no-deps | --all-deps]
+  [--features ...] [--all-features] [--no-default-features]
+  [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]
+
+project translate --project <project-dir> --backend mock|openai|hy2-mt
+  [--crate <name[@version]|crate_key>]... [--force] [--limit N] [--max-chars 6000]
+  [--endpoint <url>] [--model <name>] [--api-key <key>]
+  [--temperature <f>] [--max-tokens <n>] [--prefix <text>]
+
+project status --project <project-dir> [--json] [--all-crates]
+
+project map --project <project-dir> [--out <map.json>] [--strict]";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rustdoctor",
+    bin_name = "rustdoctor",
+    about = "Extract, translate, and validate Rust rustdoc documentation",
+    args_override_self = true,
+    disable_version_flag = true,
+    after_help = TOP_LEVEL_AFTER_HELP
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Extract translation units from rustdoc JSON
+    Extract(ExtractArgs),
+    /// Translate extracted translation units
+    Translate(TranslateArgs),
+    /// Evaluate translation quality
+    Eval(EvalArgs),
+    /// Build the rustdoc translation map
+    Map(MapArgs),
+    /// Validate generated rustdoc HTML
+    CheckHtml(CheckHtmlArgs),
+    /// Run extraction, translation, mapping, and HTML generation
+    Run(RunArgs),
+    /// Manage a dependency translation project
+    Project(ProjectCli),
+    /// Inspect extracted translation units
+    Debug(DebugArgs),
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+struct ExtractArgs {
+    /// Rustdoc JSON file
+    #[arg(long, value_name = "rustdoc.json")]
+    json: Option<String>,
+    /// Directory containing *.json rustdoc files (non-recursive)
+    #[arg(long, value_name = "dir")]
+    json_dir: Option<String>,
+    /// Output units JSONL file
+    #[arg(long, value_name = "units.jsonl")]
+    out: Option<String>,
+    /// Rust core source directory whose keywords and attributes are parsed
+    #[arg(long, value_name = "core/src")]
+    builtin_docs: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct TranslateArgs {
+    /// Input units JSONL file
+    #[arg(long, value_name = "units.jsonl")]
+    units: Option<String>,
+    /// Output translations JSONL file
+    #[arg(long, value_name = "translations.jsonl")]
+    out: Option<String>,
+    /// Existing translations JSONL file whose ok records are reused by source
+    #[arg(long, value_name = "translations.jsonl")]
+    existing: Option<String>,
+    /// Translation backend
+    #[arg(
+        long,
+        default_value = DEFAULT_BACKEND,
+        value_name = "mock|openai|hy2-mt"
+    )]
+    backend: String,
+    /// OpenAI-compatible endpoint URL
+    #[arg(long, default_value = DEFAULT_ENDPOINT, value_name = "URL")]
+    endpoint: String,
+    /// Model name used by the openai backend
+    #[arg(long, default_value = DEFAULT_MODEL, value_name = "NAME")]
+    model: String,
+    /// API key (falls back to OPENAI_API_KEY)
+    #[arg(long = "api-key", value_name = "KEY")]
+    api_key: Option<String>,
+    /// Sampling temperature used by the openai backend
+    #[arg(long, default_value = DEFAULT_TEMPERATURE, value_name = "F")]
+    temperature: String,
+    /// Maximum tokens used by the openai backend
+    #[arg(long = "max-tokens", default_value = DEFAULT_MAX_TOKENS, value_name = "N")]
+    max_tokens: String,
+    /// Maximum characters per translation request
+    #[arg(long = "max-chars", default_value = DEFAULT_MAX_CHARS, value_name = "N")]
+    max_chars: String,
+    /// Prefix added by the mock backend
+    #[arg(long, default_value = DEFAULT_PREFIX, value_name = "TEXT")]
+    prefix: String,
+    /// Translate at most N units
+    #[arg(long, value_name = "N")]
+    limit: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct EvalArgs {
+    /// Translations JSONL file to evaluate
+    #[arg(long, value_name = "translations.jsonl")]
+    translations: Option<String>,
+    /// Write the JSON report to this file
+    #[arg(long, value_name = "report.json")]
+    out: Option<String>,
+    /// Write the Markdown report to this file
+    #[arg(long, value_name = "report.md")]
+    markdown: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct MapArgs {
+    /// Translations JSONL file
+    #[arg(long, value_name = "translations.jsonl")]
+    translations: Option<String>,
+    /// Output source-to-translation map JSON file
+    #[arg(long, value_name = "map.json")]
+    out: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct CheckHtmlArgs {
+    /// HTML directory generated by rustdoc
+    #[arg(long, value_name = "html-dir")]
+    html: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Path to the rustdoc binary
+    #[arg(long, value_name = "rustdoc")]
+    rustdoc: Option<String>,
+    /// Root source file passed to rustdoc
+    #[arg(long, value_name = "lib.rs")]
+    source: Option<String>,
+    /// Crate name passed to rustdoc
+    #[arg(long = "crate-name", value_name = "name")]
+    crate_name: Option<String>,
+    /// Output directory for generated artifacts
+    #[arg(long = "out-dir", value_name = "dir")]
+    out_dir: Option<String>,
+    /// Rust edition passed to rustdoc
+    #[arg(long, default_value = DEFAULT_EDITION, value_name = "EDITION")]
+    edition: String,
+    /// Translation backend
+    #[arg(
+        long,
+        default_value = DEFAULT_BACKEND,
+        value_name = "mock|openai|hy2-mt"
+    )]
+    backend: String,
+    /// OpenAI-compatible endpoint URL
+    #[arg(long, default_value = DEFAULT_ENDPOINT, value_name = "URL")]
+    endpoint: String,
+    /// Model name used by the openai backend
+    #[arg(long, default_value = DEFAULT_MODEL, value_name = "NAME")]
+    model: String,
+    /// API key (falls back to OPENAI_API_KEY)
+    #[arg(long = "api-key", value_name = "KEY")]
+    api_key: Option<String>,
+    /// Sampling temperature used by the openai backend
+    #[arg(long, default_value = DEFAULT_TEMPERATURE, value_name = "F")]
+    temperature: String,
+    /// Maximum tokens used by the openai backend
+    #[arg(long = "max-tokens", default_value = DEFAULT_MAX_TOKENS, value_name = "N")]
+    max_tokens: String,
+    /// Maximum characters per translation request
+    #[arg(long = "max-chars", default_value = DEFAULT_MAX_CHARS, value_name = "N")]
+    max_chars: String,
+    /// Prefix added by the mock backend
+    #[arg(long, default_value = DEFAULT_PREFIX, value_name = "TEXT")]
+    prefix: String,
+    /// Translate at most N units
+    #[arg(long, value_name = "N")]
+    limit: Option<String>,
+    /// Additional arguments passed to both rustdoc invocations
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "RUSTDOC_ARGS"
+    )]
+    rest: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct DebugArgs {
+    /// Rustdoc JSON file
+    #[arg(long, value_name = "rustdoc.json")]
+    json: Option<String>,
+    /// Number of units to print
+    #[arg(long, value_name = "N")]
+    limit: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = PROJECT_USAGE, after_long_help = PROJECT_USAGE)]
+struct ProjectCli {
+    #[command(subcommand)]
+    command: Option<ProjectCommands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCommands {
+    /// Initialize a project and generate rustdoc JSON for selected crates
+    Init(ProjectInitArgs),
+    /// Incrementally sync project crates with the current dependency graph
+    Sync(ProjectSyncArgs),
+    /// Translate pending project documentation
+    Translate(ProjectTranslateArgs),
+    /// Show project translation status
+    Status(ProjectStatusArgs),
+    /// Build the project translation map
+    Map(ProjectMapArgs),
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+struct ProjectTargetArgs {
+    /// Path to Cargo.toml
+    #[arg(long, value_name = "Cargo.toml")]
+    manifest_path: Option<String>,
+    /// Cargo package spec
+    #[arg(long, value_name = "package-spec")]
+    package: Option<String>,
+    /// Dependency selection mode
+    #[arg(long, value_name = "none|auto|all|list")]
+    deps: Option<String>,
+    /// Explicit dependency crate spec (repeatable; requires --deps list)
+    #[arg(long, value_name = "name[@version]")]
+    dep: Vec<String>,
+    /// Cargo features (repeatable)
+    #[arg(long, value_name = "a,b")]
+    features: Vec<String>,
+    /// Enable all Cargo features
+    #[arg(long = "all-features")]
+    all_features: bool,
+    /// Disable default Cargo features
+    #[arg(long = "no-default-features")]
+    no_default_features: bool,
+    /// Target triple
+    #[arg(long, value_name = "triple")]
+    target: Option<String>,
+    /// Cargo toolchain passed as +toolchain
+    #[arg(long, value_name = "toolchain")]
+    toolchain: Option<String>,
+    /// Rustdoc binary path
+    #[arg(long, value_name = "path")]
+    rustdoc: Option<String>,
+    /// Cargo target directory
+    #[arg(long = "target-dir", value_name = "dir")]
+    target_dir: Option<String>,
+    /// Select no dependencies (same as --deps none)
+    #[arg(long = "no-deps")]
+    no_deps: bool,
+    /// Select all reachable dependencies (same as --deps all)
+    #[arg(long = "all-deps")]
+    all_deps: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectInitArgs {
+    #[command(flatten)]
+    target: ProjectTargetArgs,
+    /// Project output directory
+    #[arg(long, value_name = "project-dir")]
+    out: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ProjectSyncArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    #[command(flatten)]
+    target: ProjectTargetArgs,
+    /// Regenerate rustdoc JSON even when the fingerprint is unchanged
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectTranslateArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Translation backend
+    #[arg(long, value_name = "mock|openai|hy2-mt")]
+    backend: Option<String>,
+    /// Select crate by name[@version] or crate_key (repeatable)
+    #[arg(long = "crate", value_name = "name[@version]|crate_key")]
+    crate_specs: Vec<String>,
+    /// Regenerate auto translations even for current source hashes
+    #[arg(long)]
+    force: bool,
+    /// Limit new model calls to N units
+    #[arg(long, value_name = "N")]
+    limit: Option<String>,
+    /// Maximum characters per translation request
+    #[arg(long = "max-chars", default_value = DEFAULT_MAX_CHARS, value_name = "N")]
+    max_chars: String,
+    /// OpenAI-compatible endpoint URL
+    #[arg(long, default_value = DEFAULT_ENDPOINT, value_name = "URL")]
+    endpoint: String,
+    /// Model name used by the openai backend
+    #[arg(long, default_value = DEFAULT_MODEL, value_name = "NAME")]
+    model: String,
+    /// API key (falls back to OPENAI_API_KEY)
+    #[arg(long = "api-key", value_name = "KEY")]
+    api_key: Option<String>,
+    /// Sampling temperature used by the openai backend
+    #[arg(long, default_value = DEFAULT_TEMPERATURE, value_name = "F")]
+    temperature: String,
+    /// Maximum tokens used by the openai backend
+    #[arg(long = "max-tokens", default_value = DEFAULT_MAX_TOKENS, value_name = "N")]
+    max_tokens: String,
+    /// Prefix added by the mock backend
+    #[arg(long, default_value = DEFAULT_PREFIX, value_name = "TEXT")]
+    prefix: String,
+}
+
+#[derive(Debug, Args)]
+struct ProjectStatusArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Output a machine-readable JSON snapshot
+    #[arg(long)]
+    json: bool,
+    /// Include inactive historical crates
+    #[arg(long = "all-crates")]
+    all_crates: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectMapArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Output map path (defaults to <project>/translations.map.json)
+    #[arg(long, value_name = "map.json")]
+    out: Option<String>,
+    /// Fail on unresolved conflicts or stale manual records
+    #[arg(long)]
+    strict: bool,
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -29,46 +419,63 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let mut args = env::args().skip(1);
-    let Some(command) = args.next() else {
+    let cli = match Cli::try_parse_from(env::args_os()) {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | ErrorKind::DisplayVersion
+            ) =>
+        {
+            error
+                .print()
+                .map_err(|error| format!("failed to print help: {error}"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(error) => return Err(format_clap_error(error)),
+    };
+    let Some(command) = cli.command else {
         print_usage();
         return Ok(ExitCode::SUCCESS);
     };
-    let args: Vec<String> = args.collect();
     let mut exit = ExitCode::SUCCESS;
-    let interrupted = match command.as_str() {
-        "extract" => {
-            cmd_extract(&args)?;
+    let interrupted = match command {
+        Commands::Extract(args) => {
+            cmd_extract(args)?;
             false
         }
-        "translate" => cmd_translate(&args)?,
-        "eval" => {
-            if !cmd_eval(&args)? {
+        Commands::Translate(args) => cmd_translate(args)?,
+        Commands::Eval(args) => {
+            if !cmd_eval(args)? {
                 exit = ExitCode::FAILURE;
             }
             false
         }
-        "map" => {
-            cmd_map(&args)?;
+        Commands::Map(args) => {
+            cmd_map(args)?;
             false
         }
-        "check-html" => {
-            if !cmd_check_html(&args)? {
+        Commands::CheckHtml(args) => {
+            if !cmd_check_html(args)? {
                 exit = ExitCode::FAILURE;
             }
             false
         }
-        "run" => cmd_run(&args)?,
-        "project" => cmd_project(&args)?,
-        "debug" => {
-            cmd_debug(&args)?;
+        Commands::Run(args) => cmd_run(args)?,
+        Commands::Project(args) => cmd_project(args)?,
+        Commands::Debug(args) => {
+            cmd_debug(args)?;
             false
         }
-        "help" | "--help" | "-h" => {
-            print_usage();
-            false
+        Commands::External(args) => {
+            let name = args
+                .first()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Err(format!("unknown command: {name}"));
         }
-        other => return Err(format!("unknown command: {other}")),
     };
     Ok(if interrupted {
         ExitCode::from(130)
@@ -77,18 +484,64 @@ fn run() -> Result<ExitCode, String> {
     })
 }
 
-fn cmd_extract(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
-    let out_path = options.require("out")?;
-    let mut units = match (options.get("json"), options.get("json-dir")) {
+fn format_clap_error(error: clap::Error) -> String {
+    let invalid_arg = match error.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    let invalid_value = match error.get(ContextKind::InvalidValue) {
+        Some(ContextValue::String(value)) => Some(value.as_str()),
+        _ => None,
+    };
+    match error.kind() {
+        ErrorKind::UnknownArgument => match invalid_arg {
+            Some(arg) if arg.starts_with("--") => {
+                format!("unknown option {}", arg.split('=').next().unwrap_or(arg))
+            }
+            Some(arg) if arg.starts_with('-') => format!("unknown option {arg}"),
+            Some(arg) => format!("unexpected argument: {arg}"),
+            None => "unknown argument".to_string(),
+        },
+        ErrorKind::InvalidValue if invalid_value == Some("") => {
+            let name = invalid_arg
+                .and_then(|arg| arg.split_whitespace().next())
+                .unwrap_or("argument");
+            format!("missing value for {name}")
+        }
+        ErrorKind::TooManyValues => {
+            let name = invalid_arg
+                .and_then(|arg| arg.split_whitespace().next())
+                .unwrap_or("argument");
+            format!("{name} does not take a value")
+        }
+        ErrorKind::InvalidSubcommand => match error.get(ContextKind::InvalidSubcommand) {
+            Some(ContextValue::String(name)) => format!("unknown command: {name}"),
+            _ => "unknown command".to_string(),
+        },
+        _ => error
+            .render()
+            .to_string()
+            .trim_start_matches("error: ")
+            .trim()
+            .to_string(),
+    }
+}
+
+fn require_arg(value: Option<String>, name: &str) -> Result<String, String> {
+    value.ok_or_else(|| format!("missing --{name}"))
+}
+
+fn cmd_extract(args: ExtractArgs) -> Result<(), String> {
+    let out_path = require_arg(args.out, "out")?;
+    let mut units = match (args.json, args.json_dir) {
         (Some(_), Some(_)) => return Err("use either --json or --json-dir".to_string()),
         (None, None) => return Err("missing --json or --json-dir".to_string()),
-        (Some(json), None) => extract::extract(&load_json(json)?),
-        (None, Some(dir)) => extract_dir(Path::new(dir))?,
+        (Some(json), None) => extract::extract(&load_json(&json)?),
+        (None, Some(dir)) => extract_dir(Path::new(&dir))?,
     };
     let mut builtin = 0;
-    if let Some(dir) = options.get("builtin-docs") {
-        let extra = builtin_docs::extract(Path::new(dir))?;
+    if let Some(dir) = args.builtin_docs {
+        let extra = builtin_docs::extract(Path::new(&dir))?;
         builtin = extra.len();
         merge_units(&mut units, extra);
     }
@@ -150,66 +603,57 @@ fn extract_dir(dir: &Path) -> Result<Vec<extract::Unit>, String> {
     Ok(units)
 }
 
-fn cmd_translate(args: &[String]) -> Result<bool, String> {
-    let options = Options::parse(args)?;
-    let units_path = options.require("units")?;
-    let out_path = options.require("out")?;
+fn cmd_translate(args: TranslateArgs) -> Result<bool, String> {
+    let TranslateArgs {
+        units,
+        out,
+        existing: existing_path,
+        backend,
+        endpoint,
+        model,
+        api_key,
+        temperature,
+        max_tokens,
+        max_chars,
+        prefix,
+        limit,
+    } = args;
+    let units_path = require_arg(units, "units")?;
+    let out_path = require_arg(out, "out")?;
     let units = map::read_units(Path::new(&units_path))?;
 
     let mut existing: HashMap<String, String> = HashMap::new();
-    if let Some(path) = options.get("existing") {
-        for record in map::read_translations(Path::new(path))? {
+    if let Some(path) = existing_path {
+        for record in map::read_translations(Path::new(&path))? {
             if record.status == "ok" && !record.translation.trim().is_empty() {
                 existing.insert(record.source, record.translation);
             }
         }
     }
 
-    let backend = options.get("backend").unwrap_or("mock");
-    let translator: Box<dyn Translator> = match backend {
-        "mock" => Box::new(MockTranslator {
-            prefix: options.get("prefix").unwrap_or("【译】").to_string(),
-        }),
+    let translator: Box<dyn Translator> = match backend.as_str() {
+        "mock" => Box::new(MockTranslator { prefix }),
         "openai" => Box::new(OpenAiTranslator {
-            endpoint: options
-                .get("endpoint")
-                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
-                .to_string(),
-            model: options.get("model").unwrap_or("local").to_string(),
-            api_key: options
-                .get("api-key")
-                .map(str::to_string)
-                .or_else(|| env::var("OPENAI_API_KEY").ok()),
-            temperature: options
-                .get("temperature")
-                .unwrap_or("0.2")
+            endpoint,
+            model,
+            api_key: api_key.or_else(|| env::var("OPENAI_API_KEY").ok()),
+            temperature: temperature
                 .parse()
                 .map_err(|_| "invalid --temperature".to_string())?,
-            max_tokens: options
-                .get("max-tokens")
-                .unwrap_or("4096")
+            max_tokens: max_tokens
                 .parse()
                 .map_err(|_| "invalid --max-tokens".to_string())?,
         }),
         "hy2-mt" => Box::new(HyMT2Translator {
-            endpoint: options
-                .get("endpoint")
-                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
-                .to_string(),
-            api_key: options
-                .get("api-key")
-                .map(str::to_string)
-                .or_else(|| env::var("OPENAI_API_KEY").ok()),
+            endpoint,
+            api_key: api_key.or_else(|| env::var("OPENAI_API_KEY").ok()),
         }),
         other => return Err(format!("unknown backend: {other}")),
     };
-    let max_chars: usize = options
-        .get("max-chars")
-        .unwrap_or("6000")
+    let max_chars: usize = max_chars
         .parse()
         .map_err(|_| "invalid --max-chars".to_string())?;
-    let limit: Option<usize> = options
-        .get("limit")
+    let limit: Option<usize> = limit
         .map(|value| value.parse().map_err(|_| "invalid --limit".to_string()))
         .transpose()?;
     let total = limit.map_or(units.len(), |limit| limit.min(units.len()));
@@ -305,18 +749,17 @@ fn cmd_translate(args: &[String]) -> Result<bool, String> {
     Ok(false)
 }
 
-fn cmd_eval(args: &[String]) -> Result<bool, String> {
-    let options = Options::parse(args)?;
-    let translations_path = options.require("translations")?;
+fn cmd_eval(args: EvalArgs) -> Result<bool, String> {
+    let translations_path = require_arg(args.translations, "translations")?;
     let records = map::read_translations(Path::new(&translations_path))?;
     let report = bench::evaluate(&records, &translations_path);
 
-    if let Some(path) = options.get("out") {
-        bench::write_report(Path::new(path), &report)?;
+    if let Some(path) = args.out {
+        bench::write_report(Path::new(&path), &report)?;
         println!("report -> {path}");
     }
-    if let Some(path) = options.get("markdown") {
-        fs::write(path, bench::render_markdown(&report))
+    if let Some(path) = args.markdown {
+        fs::write(&path, bench::render_markdown(&report))
             .map_err(|error| format!("{path}: {error}"))?;
         println!("markdown -> {path}");
     }
@@ -340,19 +783,17 @@ fn cmd_eval(args: &[String]) -> Result<bool, String> {
     Ok(summary.failed == 0)
 }
 
-fn cmd_map(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
-    let translations_path = options.require("translations")?;
-    let out_path = options.require("out")?;
+fn cmd_map(args: MapArgs) -> Result<(), String> {
+    let translations_path = require_arg(args.translations, "translations")?;
+    let out_path = require_arg(args.out, "out")?;
     let records = map::read_translations(Path::new(&translations_path))?;
     let count = map::write_map(Path::new(&out_path), &records)?;
     println!("wrote {count} entries -> {out_path}");
     Ok(())
 }
 
-fn cmd_check_html(args: &[String]) -> Result<bool, String> {
-    let options = Options::parse(args)?;
-    let html_dir = options.require("html")?;
+fn cmd_check_html(args: CheckHtmlArgs) -> Result<bool, String> {
+    let html_dir = require_arg(args.html, "html")?;
     let report = html::check_dir(Path::new(&html_dir))?;
     for issue in &report.issues {
         println!(
@@ -371,14 +812,28 @@ fn cmd_check_html(args: &[String]) -> Result<bool, String> {
     Ok(report.passed())
 }
 
-fn cmd_run(args: &[String]) -> Result<bool, String> {
-    let options = Options::parse(args)?;
-    let rustdoc = options.require("rustdoc")?;
-    let source = options.require("source")?;
-    let crate_name = options.require("crate-name")?;
-    let out_dir = PathBuf::from(options.require("out-dir")?);
-    let edition = options.get("edition").unwrap_or("2021");
-    let backend = options.get("backend").unwrap_or("mock");
+fn cmd_run(args: RunArgs) -> Result<bool, String> {
+    let RunArgs {
+        rustdoc: rustdoc_arg,
+        source: source_arg,
+        crate_name: crate_name_arg,
+        out_dir: out_dir_arg,
+        edition,
+        backend,
+        endpoint,
+        model,
+        api_key,
+        temperature,
+        max_tokens,
+        max_chars,
+        prefix,
+        limit,
+        rest,
+    } = args;
+    let rustdoc = require_arg(rustdoc_arg, "rustdoc")?;
+    let source = require_arg(source_arg, "source")?;
+    let crate_name = require_arg(crate_name_arg, "crate-name")?;
+    let out_dir = PathBuf::from(require_arg(out_dir_arg, "out-dir")?);
     let json_dir = out_dir.join("json");
     let html_dir = out_dir.join("html");
     let units_path = out_dir.join("units.jsonl");
@@ -391,7 +846,7 @@ fn cmd_run(args: &[String]) -> Result<bool, String> {
         "--crate-name".to_string(),
         crate_name.clone(),
         "--edition".to_string(),
-        edition.to_string(),
+        edition.clone(),
         "--crate-type".to_string(),
         "lib".to_string(),
         source.clone(),
@@ -402,7 +857,7 @@ fn cmd_run(args: &[String]) -> Result<bool, String> {
         "-Z".to_string(),
         "unstable-options".to_string(),
     ];
-    json_args.extend(options.rest().iter().cloned());
+    json_args.extend(rest.iter().cloned());
     run_command(&rustdoc, &json_args, None)?;
 
     let json_path = json_dir.join(format!("{crate_name}.json"));
@@ -411,58 +866,45 @@ fn cmd_run(args: &[String]) -> Result<bool, String> {
     map::write_units(&units_path, &units)?;
     println!("extracted {} translation units", units.len());
 
-    let mut translate_args = vec![
-        "--units".to_string(),
-        units_path.display().to_string(),
-        "--out".to_string(),
-        translations_path.display().to_string(),
-        "--backend".to_string(),
-        backend.to_string(),
-    ];
-    if translations_path.exists() {
-        translate_args.push("--existing".to_string());
-        translate_args.push(translations_path.display().to_string());
-    }
-    for key in [
-        "endpoint",
-        "model",
-        "api-key",
-        "temperature",
-        "max-tokens",
-        "max-chars",
-        "prefix",
-        "limit",
-    ] {
-        if let Some(value) = options.get(key) {
-            translate_args.push(format!("--{key}"));
-            translate_args.push(value.to_string());
-        }
-    }
-    let interrupted = cmd_translate(&translate_args)?;
+    let translate_args = TranslateArgs {
+        units: Some(units_path.display().to_string()),
+        out: Some(translations_path.display().to_string()),
+        existing: translations_path
+            .exists()
+            .then(|| translations_path.display().to_string()),
+        backend,
+        endpoint,
+        model,
+        api_key,
+        temperature,
+        max_tokens,
+        max_chars,
+        prefix,
+        limit,
+    };
+    let interrupted = cmd_translate(translate_args)?;
     if interrupted {
         println!("interrupted; skipping map and html");
         return Ok(true);
     }
-    cmd_map(&[
-        "--translations".to_string(),
-        translations_path.display().to_string(),
-        "--out".to_string(),
-        map_path.display().to_string(),
-    ])?;
+    cmd_map(MapArgs {
+        translations: Some(translations_path.display().to_string()),
+        out: Some(map_path.display().to_string()),
+    })?;
 
     fs::create_dir_all(&html_dir).map_err(|error| format!("{}: {error}", html_dir.display()))?;
     let mut html_args = vec![
         "--crate-name".to_string(),
         crate_name.clone(),
         "--edition".to_string(),
-        edition.to_string(),
+        edition,
         "--crate-type".to_string(),
         "lib".to_string(),
         source.clone(),
         "-o".to_string(),
         html_dir.display().to_string(),
     ];
-    html_args.extend(options.rest().iter().cloned());
+    html_args.extend(rest.iter().cloned());
     run_command(
         &rustdoc,
         &html_args,
@@ -474,17 +916,14 @@ fn cmd_run(args: &[String]) -> Result<bool, String> {
     Ok(false)
 }
 
-fn cmd_debug(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
-    let json_path = options.require("json")?;
+fn cmd_debug(args: DebugArgs) -> Result<(), String> {
+    let json_path = require_arg(args.json, "json")?;
     let krate = load_json(&json_path)?;
     let units = extract::extract(&krate);
-    for unit in units.iter().take(
-        options
-            .get("limit")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10),
-    ) {
+    for unit in units
+        .iter()
+        .take(args.limit.and_then(|v| v.parse().ok()).unwrap_or(10))
+    {
         println!("{} [{}] {}", unit.path, unit.kind, unit.signature);
         println!("  span: {}", unit.span.as_deref().unwrap_or("-"));
         let masked = md::mask(&unit.source);
@@ -494,161 +933,110 @@ fn cmd_debug(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-const PROJECT_INIT_VALUE_OPTS: &[&str] = &[
-    "manifest-path",
-    "package",
-    "out",
-    "deps",
-    "dep",
-    "features",
-    "target",
-    "toolchain",
-    "rustdoc",
-    "target-dir",
-];
-const PROJECT_INIT_BOOL_OPTS: &[&str] =
-    &["all-features", "no-default-features", "no-deps", "all-deps"];
-const PROJECT_SYNC_VALUE_OPTS: &[&str] = &[
-    "project",
-    "manifest-path",
-    "package",
-    "deps",
-    "dep",
-    "features",
-    "target",
-    "toolchain",
-    "rustdoc",
-    "target-dir",
-];
-const PROJECT_SYNC_BOOL_OPTS: &[&str] = &[
-    "all-features",
-    "no-default-features",
-    "no-deps",
-    "all-deps",
-    "force",
-];
-const PROJECT_STATUS_VALUE_OPTS: &[&str] = &["project"];
-const PROJECT_STATUS_BOOL_OPTS: &[&str] = &["json", "all-crates"];
-const PROJECT_TRANSLATE_VALUE_OPTS: &[&str] = &[
-    "project",
-    "backend",
-    "crate",
-    "limit",
-    "max-chars",
-    "endpoint",
-    "model",
-    "api-key",
-    "temperature",
-    "max-tokens",
-    "prefix",
-];
-const PROJECT_TRANSLATE_BOOL_OPTS: &[&str] = &["force"];
-const PROJECT_MAP_VALUE_OPTS: &[&str] = &["project", "out"];
-const PROJECT_MAP_BOOL_OPTS: &[&str] = &["strict"];
-
-fn cmd_project(args: &[String]) -> Result<bool, String> {
-    let Some(subcommand) = args.first() else {
+fn cmd_project(args: ProjectCli) -> Result<bool, String> {
+    let Some(command) = args.command else {
         print_project_usage();
         return Ok(false);
     };
-    let rest = &args[1..];
-    match subcommand.as_str() {
-        "init" => {
-            cmd_project_init(rest)?;
+    match command {
+        ProjectCommands::Init(args) => {
+            cmd_project_init(args)?;
             Ok(false)
         }
-        "sync" => {
-            cmd_project_sync(rest)?;
+        ProjectCommands::Sync(args) => {
+            cmd_project_sync(args)?;
             Ok(false)
         }
-        "translate" => cmd_project_translate(rest),
-        "status" => {
-            cmd_project_status(rest)?;
+        ProjectCommands::Translate(args) => cmd_project_translate(args),
+        ProjectCommands::Status(args) => {
+            cmd_project_status(args)?;
             Ok(false)
         }
-        "map" => {
-            cmd_project_map(rest)?;
+        ProjectCommands::Map(args) => {
+            cmd_project_map(args)?;
             Ok(false)
         }
-        "review" => Err(
-            "project review is not implemented yet (stage 3 supports init, sync, translate, status, and map)"
-                .to_string(),
-        ),
-        "help" | "--help" | "-h" => {
-            print_project_usage();
-            Ok(false)
+        ProjectCommands::External(args) => {
+            let name = args
+                .first()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name == "review" {
+                Err(
+                    "project review is not implemented yet (stage 3 supports init, sync, translate, status, and map)"
+                        .to_string(),
+                )
+            } else {
+                Err(format!("unknown project subcommand: {name}"))
+            }
         }
-        other => Err(format!("unknown project subcommand: {other}")),
     }
 }
 
-fn cmd_project_init(args: &[String]) -> Result<(), String> {
-    let options = ProjectArgs::parse(args, PROJECT_INIT_VALUE_OPTS, PROJECT_INIT_BOOL_OPTS)?;
-    let manifest_path = options.require("manifest-path")?;
-    let package = options.require("package")?;
-    let out = options.require("out")?;
-    let features = collect_features(&options);
-    let overrides = TargetOverrides {
-        manifest_path: Some(absolute_path(Path::new(&manifest_path))?),
-        package: Some(package),
+fn build_target_overrides(
+    target: &ProjectTargetArgs,
+    manifest_path: Option<PathBuf>,
+    package: Option<String>,
+) -> Result<TargetOverrides, String> {
+    let features = collect_features(target);
+    let deps = parse_project_deps(target)?;
+    let rustdoc = target
+        .rustdoc
+        .as_deref()
+        .map(normalize_rustdoc_option)
+        .transpose()?;
+    let target_dir = target
+        .target_dir
+        .as_deref()
+        .map(resolve_target_dir_option)
+        .transpose()?;
+    Ok(TargetOverrides {
+        manifest_path,
+        package,
         features,
-        all_features: options.has("all-features").then_some(true),
-        no_default_features: options.has("no-default-features").then_some(true),
-        deps: parse_project_deps(&options)?,
-        target_triple: options.get("target").map(str::to_string),
-        toolchain: options.get("toolchain").map(str::to_string),
-        rustdoc: options
-            .get("rustdoc")
-            .map(normalize_rustdoc_option)
-            .transpose()?,
-        target_dir: options
-            .get("target-dir")
-            .map(resolve_target_dir_option)
-            .transpose()?,
-    };
+        all_features: target.all_features.then_some(true),
+        no_default_features: target.no_default_features.then_some(true),
+        deps,
+        target_triple: target.target.clone(),
+        toolchain: target.toolchain.clone(),
+        rustdoc,
+        target_dir,
+    })
+}
+
+fn cmd_project_init(args: ProjectInitArgs) -> Result<(), String> {
+    let manifest_path = require_arg(args.target.manifest_path.clone(), "manifest-path")?;
+    let package = require_arg(args.target.package.clone(), "package")?;
+    let out = require_arg(args.out, "out")?;
+    let manifest_abs = absolute_path(Path::new(&manifest_path))?;
+    let overrides = build_target_overrides(&args.target, Some(manifest_abs), Some(package))?;
     let out_abs = absolute_path(Path::new(&out))?;
     let report = project_sync::init_project(&out_abs, &overrides)?;
     print_sync_report("initialized", &out_abs, &report);
     Ok(())
 }
 
-fn cmd_project_sync(args: &[String]) -> Result<(), String> {
-    let options = ProjectArgs::parse(args, PROJECT_SYNC_VALUE_OPTS, PROJECT_SYNC_BOOL_OPTS)?;
-    let project = options.require("project")?;
+fn cmd_project_sync(args: ProjectSyncArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
     let project_abs = absolute_path(Path::new(&project))?;
-    let features = collect_features(&options);
-    let overrides = TargetOverrides {
-        manifest_path: options
-            .get("manifest-path")
-            .map(|value| absolute_path(Path::new(value)))
-            .transpose()?,
-        package: options.get("package").map(str::to_string),
-        features,
-        all_features: options.has("all-features").then_some(true),
-        no_default_features: options.has("no-default-features").then_some(true),
-        deps: parse_project_deps(&options)?,
-        target_triple: options.get("target").map(str::to_string),
-        toolchain: options.get("toolchain").map(str::to_string),
-        rustdoc: options
-            .get("rustdoc")
-            .map(normalize_rustdoc_option)
-            .transpose()?,
-        target_dir: options
-            .get("target-dir")
-            .map(resolve_target_dir_option)
-            .transpose()?,
-    };
-    let report = project_sync::sync_project(&project_abs, &overrides, options.has("force"))?;
+    let manifest_path = args
+        .target
+        .manifest_path
+        .as_deref()
+        .map(|value| absolute_path(Path::new(value)))
+        .transpose()?;
+    let overrides =
+        build_target_overrides(&args.target, manifest_path, args.target.package.clone())?;
+    let report = project_sync::sync_project(&project_abs, &overrides, args.force)?;
     print_sync_report("synced", &project_abs, &report);
     Ok(())
 }
 
-fn cmd_project_status(args: &[String]) -> Result<(), String> {
-    let options = ProjectArgs::parse(args, PROJECT_STATUS_VALUE_OPTS, PROJECT_STATUS_BOOL_OPTS)?;
-    let project = options.require("project")?;
+fn cmd_project_status(args: ProjectStatusArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
     let project_abs = absolute_path(Path::new(&project))?;
-    let status = project_status(&project_abs, options.has("all-crates"))?;
-    if options.has("json") {
+    let status = project_status(&project_abs, args.all_crates)?;
+    if args.json {
         let json = serde_json::to_string_pretty(&status)
             .map_err(|error| format!("failed to serialize project status: {error}"))?;
         println!("{json}");
@@ -711,49 +1099,40 @@ fn install_interrupt_handler() -> Arc<AtomicBool> {
     interrupted
 }
 
-fn cmd_project_translate(args: &[String]) -> Result<bool, String> {
-    let options = ProjectArgs::parse(
-        args,
-        PROJECT_TRANSLATE_VALUE_OPTS,
-        PROJECT_TRANSLATE_BOOL_OPTS,
-    )?;
-    let project = options.require("project")?;
+fn cmd_project_translate(args: ProjectTranslateArgs) -> Result<bool, String> {
+    let ProjectTranslateArgs {
+        project,
+        backend,
+        crate_specs,
+        force,
+        limit,
+        max_chars,
+        endpoint,
+        model,
+        api_key,
+        temperature,
+        max_tokens,
+        prefix,
+    } = args;
+    let project = require_arg(project, "project")?;
     let project_abs = absolute_path(Path::new(&project))?;
-    let backend = options.require("backend")?;
+    let backend = require_arg(backend, "backend")?;
     let translator: Box<dyn Translator> = match backend.as_str() {
-        "mock" => Box::new(MockTranslator {
-            prefix: options.get("prefix").unwrap_or("【译】").to_string(),
-        }),
+        "mock" => Box::new(MockTranslator { prefix }),
         "openai" => Box::new(OpenAiTranslator {
-            endpoint: options
-                .get("endpoint")
-                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
-                .to_string(),
-            model: options.get("model").unwrap_or("local").to_string(),
-            api_key: options
-                .get("api-key")
-                .map(str::to_string)
-                .or_else(|| env::var("OPENAI_API_KEY").ok()),
-            temperature: options
-                .get("temperature")
-                .unwrap_or("0.2")
+            endpoint,
+            model,
+            api_key: api_key.or_else(|| env::var("OPENAI_API_KEY").ok()),
+            temperature: temperature
                 .parse()
                 .map_err(|_| "invalid --temperature".to_string())?,
-            max_tokens: options
-                .get("max-tokens")
-                .unwrap_or("4096")
+            max_tokens: max_tokens
                 .parse()
                 .map_err(|_| "invalid --max-tokens".to_string())?,
         }),
         "hy2-mt" => Box::new(HyMT2Translator {
-            endpoint: options
-                .get("endpoint")
-                .unwrap_or("http://127.0.0.1:8080/v1/chat/completions")
-                .to_string(),
-            api_key: options
-                .get("api-key")
-                .map(str::to_string)
-                .or_else(|| env::var("OPENAI_API_KEY").ok()),
+            endpoint,
+            api_key: api_key.or_else(|| env::var("OPENAI_API_KEY").ok()),
         }),
         other => {
             return Err(format!(
@@ -761,18 +1140,15 @@ fn cmd_project_translate(args: &[String]) -> Result<bool, String> {
             ));
         }
     };
-    let max_chars: usize = options
-        .get("max-chars")
-        .unwrap_or("6000")
+    let max_chars: usize = max_chars
         .parse()
         .map_err(|_| "invalid --max-chars".to_string())?;
-    let limit: Option<usize> = options
-        .get("limit")
+    let limit: Option<usize> = limit
         .map(|value| value.parse().map_err(|_| "invalid --limit".to_string()))
         .transpose()?;
     let translate_options = ProjectTranslateOptions {
-        crate_specs: options.get_all("crate").to_vec(),
-        force: options.has("force"),
+        crate_specs,
+        force,
         limit,
         max_chars,
     };
@@ -849,19 +1225,18 @@ fn cmd_project_translate(args: &[String]) -> Result<bool, String> {
     Ok(false)
 }
 
-fn cmd_project_map(args: &[String]) -> Result<(), String> {
-    let options = ProjectArgs::parse(args, PROJECT_MAP_VALUE_OPTS, PROJECT_MAP_BOOL_OPTS)?;
-    let project = options.require("project")?;
+fn cmd_project_map(args: ProjectMapArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
     let project_abs = absolute_path(Path::new(&project))?;
-    let out = options
-        .get("out")
-        .map(|value| absolute_path(Path::new(value)))
+    let out = args
+        .out
+        .map(|value| absolute_path(Path::new(&value)))
         .transpose()?;
     let report = map_project(
         &project_abs,
         &ProjectMapOptions {
             out,
-            strict: options.has("strict"),
+            strict: args.strict,
         },
     )?;
     for warning in &report.warnings {
@@ -885,20 +1260,19 @@ fn cmd_project_map(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_features(options: &ProjectArgs) -> Option<Vec<String>> {
-    let values = options.get_all("features");
-    if values.is_empty() {
+fn collect_features(options: &ProjectTargetArgs) -> Option<Vec<String>> {
+    if options.features.is_empty() {
         None
     } else {
-        Some(values.to_vec())
+        Some(options.features.clone())
     }
 }
 
-fn parse_project_deps(options: &ProjectArgs) -> Result<Option<DepsConfig>, String> {
-    let deps_value = options.get("deps");
-    let no_deps = options.has("no-deps");
-    let all_deps = options.has("all-deps");
-    let dep_specs = options.get_all("dep");
+fn parse_project_deps(options: &ProjectTargetArgs) -> Result<Option<DepsConfig>, String> {
+    let deps_value = options.deps.as_deref();
+    let no_deps = options.no_deps;
+    let all_deps = options.all_deps;
+    let dep_specs = &options.dep;
     let mode_count =
         usize::from(deps_value.is_some()) + usize::from(no_deps) + usize::from(all_deps);
     if mode_count > 1 {
@@ -924,7 +1298,7 @@ fn parse_project_deps(options: &ProjectArgs) -> Result<Option<DepsConfig>, Strin
         }
         return Ok(Some(DepsConfig {
             mode,
-            explicit: dep_specs.to_vec(),
+            explicit: dep_specs.clone(),
         }));
     }
     if !dep_specs.is_empty() {
@@ -1011,98 +1385,7 @@ fn print_sync_report(action: &str, project_dir: &Path, report: &SyncReport) {
 }
 
 fn print_project_usage() {
-    println!(
-        "rustdoctor project <init|sync|translate|status|map> [options]\n\n\
-project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>\n\
-  [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...\n\
-  [--features <a,b>] [--all-features] [--no-default-features]\n\
-  [--target <triple>] [--toolchain <toolchain>] [--rustdoc <path>] [--target-dir <dir>]\n\n\
-project sync --project <project-dir>\n\
-  [--manifest-path ...] [--package ...] [--deps ...] [--dep ...] [--no-deps | --all-deps]\n\
-  [--features ...] [--all-features] [--no-default-features]\n\
-  [--target ...] [--toolchain ...] [--rustdoc ...] [--target-dir ...] [--force]\n\n\
-project translate --project <project-dir> --backend mock|openai|hy2-mt\n\
-  [--crate <name[@version]|crate_key>]... [--force] [--limit N] [--max-chars 6000]\n\
-  [--endpoint <url>] [--model <name>] [--api-key <key>]\n\
-  [--temperature <f>] [--max-tokens <n>] [--prefix <text>]\n\n\
-project status --project <project-dir> [--json] [--all-crates]\n\n\
-project map --project <project-dir> [--out <map.json>] [--strict]\n"
-    );
-}
-
-struct ProjectArgs {
-    values: HashMap<String, Vec<String>>,
-    flags: HashSet<String>,
-}
-
-impl ProjectArgs {
-    fn parse(args: &[String], value_opts: &[&str], bool_opts: &[&str]) -> Result<Self, String> {
-        let mut values: HashMap<String, Vec<String>> = HashMap::new();
-        let mut flags = HashSet::new();
-        let mut index = 0;
-        while index < args.len() {
-            let arg = &args[index];
-            let Some(body) = arg.strip_prefix("--") else {
-                return Err(format!("unexpected argument: {arg}"));
-            };
-            if let Some((name, value)) = body.split_once('=') {
-                if !value_opts.contains(&name) {
-                    if bool_opts.contains(&name) {
-                        return Err(format!("--{name} does not take a value"));
-                    }
-                    return Err(format!("unknown option --{name}"));
-                }
-                values
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(value.to_string());
-                index += 1;
-                continue;
-            }
-            if bool_opts.contains(&body) {
-                flags.insert(body.to_string());
-                index += 1;
-                continue;
-            }
-            if value_opts.contains(&body) {
-                let Some(value) = args.get(index + 1) else {
-                    return Err(format!("missing value for --{body}"));
-                };
-                if value.starts_with("--") {
-                    return Err(format!("missing value for --{body}"));
-                }
-                values
-                    .entry(body.to_string())
-                    .or_default()
-                    .push(value.clone());
-                index += 2;
-                continue;
-            }
-            return Err(format!("unknown option --{body}"));
-        }
-        Ok(Self { values, flags })
-    }
-
-    fn get(&self, name: &str) -> Option<&str> {
-        self.values
-            .get(name)
-            .and_then(|values| values.last())
-            .map(String::as_str)
-    }
-
-    fn get_all(&self, name: &str) -> &[String] {
-        self.values.get(name).map(Vec::as_slice).unwrap_or(&[])
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.flags.contains(name)
-    }
-
-    fn require(&self, name: &str) -> Result<String, String> {
-        self.get(name)
-            .map(str::to_string)
-            .ok_or_else(|| format!("missing --{name}"))
-    }
+    println!("{PROJECT_USAGE}");
 }
 
 fn load_json(path: &str) -> Result<rustdoc_types::Crate, String> {
@@ -1146,52 +1429,211 @@ Interrupt:\n\
     );
 }
 
-struct Options {
-    values: HashMap<String, String>,
-    rest: Vec<String>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
 
-impl Options {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut values = HashMap::new();
-        let mut rest = Vec::new();
-        let mut index = 0;
-        while index < args.len() {
-            let arg = &args[index];
-            if arg == "--" {
-                rest.extend_from_slice(&args[index + 1..]);
-                break;
-            }
-            if let Some(name) = arg.strip_prefix("--") {
-                if let Some((name, value)) = name.split_once('=') {
-                    values.insert(name.to_string(), value.to_string());
-                    index += 1;
-                } else {
-                    let Some(value) = args.get(index + 1) else {
-                        return Err(format!("missing value for --{name}"));
-                    };
-                    values.insert(name.to_string(), value.clone());
-                    index += 2;
-                }
-            } else {
-                rest.push(arg.clone());
-                index += 1;
-            }
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn clap_parses_project_options_with_equals_and_repeated_values() {
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "init",
+            "--manifest-path",
+            "old/Cargo.toml",
+            "--manifest-path=new/Cargo.toml",
+            "--package",
+            "demo",
+            "--out",
+            "out-dir",
+            "--deps=list",
+            "--dep",
+            "serde",
+            "--dep=tokio@1.0",
+            "--features",
+            "f1",
+            "--features=f2",
+            "--all-features",
+            "--no-default-features",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--toolchain",
+            "nightly",
+            "--rustdoc",
+            "rustdoc",
+            "--target-dir",
+            "target-dir",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command: Some(ProjectCommands::Init(args)),
+        })) = cli.command
+        else {
+            panic!("expected project init");
+        };
+        assert_eq!(args.target.manifest_path.as_deref(), Some("new/Cargo.toml"));
+        assert_eq!(args.target.package.as_deref(), Some("demo"));
+        assert_eq!(args.out.as_deref(), Some("out-dir"));
+        assert_eq!(args.target.deps.as_deref(), Some("list"));
+        assert_eq!(args.target.dep, ["serde", "tokio@1.0"]);
+        assert_eq!(args.target.features, ["f1", "f2"]);
+        assert!(args.target.all_features);
+        assert!(args.target.no_default_features);
+        assert!(!args.target.no_deps);
+        assert!(!args.target.all_deps);
+        assert_eq!(
+            args.target.target.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(args.target.toolchain.as_deref(), Some("nightly"));
+        assert_eq!(args.target.rustdoc.as_deref(), Some("rustdoc"));
+        assert_eq!(args.target.target_dir.as_deref(), Some("target-dir"));
+    }
+
+    #[test]
+    fn clap_parses_repeated_project_subcommand_flags_and_crates() {
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "sync",
+            "--project",
+            "old",
+            "--project=new",
+            "--dep",
+            "a",
+            "--dep=b",
+            "--features",
+            "f1",
+            "--features=f2",
+            "--all-features",
+            "--no-default-features",
+            "--no-deps",
+            "--force",
+            "--force",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command: Some(ProjectCommands::Sync(args)),
+        })) = cli.command
+        else {
+            panic!("expected project sync");
+        };
+        assert_eq!(args.project.as_deref(), Some("new"));
+        assert_eq!(args.target.dep, ["a", "b"]);
+        assert_eq!(args.target.features, ["f1", "f2"]);
+        assert!(args.target.all_features);
+        assert!(args.target.no_default_features);
+        assert!(args.target.no_deps);
+        assert!(!args.target.all_deps);
+        assert!(args.force);
+
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "translate",
+            "--project",
+            "project-dir",
+            "--backend=mock",
+            "--crate",
+            "demo",
+            "--crate=serde@1.0.0",
+            "--force",
+            "--limit=5",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command: Some(ProjectCommands::Translate(args)),
+        })) = cli.command
+        else {
+            panic!("expected project translate");
+        };
+        assert_eq!(args.project.as_deref(), Some("project-dir"));
+        assert_eq!(args.backend.as_deref(), Some("mock"));
+        assert_eq!(args.crate_specs, ["demo", "serde@1.0.0"]);
+        assert!(args.force);
+        assert_eq!(args.limit.as_deref(), Some("5"));
+        assert_eq!(args.max_chars, DEFAULT_MAX_CHARS);
+        assert_eq!(args.endpoint, DEFAULT_ENDPOINT);
+        assert_eq!(args.model, DEFAULT_MODEL);
+        assert_eq!(args.temperature, DEFAULT_TEMPERATURE);
+        assert_eq!(args.max_tokens, DEFAULT_MAX_TOKENS);
+        assert_eq!(args.prefix, DEFAULT_PREFIX);
+
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "map",
+            "--project",
+            "old",
+            "--project=new",
+            "--out=map.json",
+            "--strict",
+            "--strict",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command: Some(ProjectCommands::Map(args)),
+        })) = cli.command
+        else {
+            panic!("expected project map");
+        };
+        assert_eq!(args.project.as_deref(), Some("new"));
+        assert_eq!(args.out.as_deref(), Some("map.json"));
+        assert!(args.strict);
+    }
+
+    #[test]
+    fn clap_parses_run_trailing_rustdoc_arguments() {
+        for args in [
+            vec![
+                "rustdoctor",
+                "run",
+                "--rustdoc",
+                "rustdoc",
+                "--source",
+                "lib.rs",
+                "--crate-name",
+                "demo",
+                "--out-dir",
+                "out",
+                "--",
+                "--sysroot",
+                "sysroot",
+                "--extern",
+                "dep=dep.rlib",
+            ],
+            vec![
+                "rustdoctor",
+                "run",
+                "--rustdoc",
+                "rustdoc",
+                "--source",
+                "lib.rs",
+                "--crate-name",
+                "demo",
+                "--out-dir",
+                "out",
+                "--sysroot",
+                "sysroot",
+                "--extern",
+                "dep=dep.rlib",
+            ],
+        ] {
+            let cli = parse(&args);
+            let Some(Commands::Run(args)) = cli.command else {
+                panic!("expected run");
+            };
+            assert_eq!(args.rustdoc.as_deref(), Some("rustdoc"));
+            assert_eq!(args.source.as_deref(), Some("lib.rs"));
+            assert_eq!(args.crate_name.as_deref(), Some("demo"));
+            assert_eq!(args.out_dir.as_deref(), Some("out"));
+            assert_eq!(args.edition, DEFAULT_EDITION);
+            assert_eq!(args.backend, DEFAULT_BACKEND);
+            assert_eq!(
+                args.rest,
+                ["--sysroot", "sysroot", "--extern", "dep=dep.rlib"]
+            );
         }
-        Ok(Self { values, rest })
-    }
-
-    fn get(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(String::as_str)
-    }
-
-    fn require(&self, name: &str) -> Result<String, String> {
-        self.get(name)
-            .map(str::to_string)
-            .ok_or_else(|| format!("missing --{name}"))
-    }
-
-    fn rest(&self) -> &[String] {
-        &self.rest
     }
 }
