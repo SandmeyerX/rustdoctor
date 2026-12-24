@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::extract::DocEntry;
 use crate::hash::{source_hash, stable_id};
 
+pub mod deps;
+pub mod map;
+pub mod review;
+pub mod sync;
+pub mod translate;
+
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 pub const PROJECT_ITEM_DOMAIN: &str = "project-item-v1";
 

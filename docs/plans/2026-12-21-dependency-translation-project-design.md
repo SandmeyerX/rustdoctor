@@ -554,11 +554,12 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 
 建议的 `doctor_core` 模块划分：
 
-- `project.rs`：项目目录布局、manifest/units/auto/manual 数据结构与原子读写、状态计算、共享 manual 定位。
-- `deps.rs`（或 `project_deps.rs`）：`cargo metadata` 解析、依赖选择、auto 重导出发现、rustdoc JSON 生成与指纹。
-- `project_sync.rs`：sync 编排、diff、缓存判断、写回。
-- `project_translate.rs`：多 crate 翻译队列、source 缓存、manual 优先级、journal/恢复。
-- `project_map.rs`：有效译文解析、source 冲突检测、单 map 输出。
+- `project.rs` + `project/` 模块包（Rust 2018 布局，不使用 `mod.rs`）：`project.rs` 保留项目目录布局、manifest/units/auto/manual 数据结构与原子读写、状态计算、共享 manual 定位，并声明全部子模块。
+  - `project/deps.rs`：`cargo metadata` 解析、依赖选择、auto 重导出发现、rustdoc JSON 生成与指纹。
+  - `project/sync.rs`：sync 编排、diff、缓存判断、写回。
+  - `project/translate.rs`：多 crate 翻译队列、source 缓存、manual 优先级、journal/恢复。
+  - `project/map.rs`：有效译文解析、source 冲突检测、单 map 输出。
+  - `project/review.rs`：人工审阅 list/set/clear、共享 manual 人工记录管理与状态分类。
 - `archive.rs` / `site.rs`（阶段 5）：catalog、多 root 共享 store、crates.io 源码获取/feature variant、站点目录生成与 `check-html` 编排（见第 15 节）。
 - `extract.rs`：保留现有 `extract(krate) -> Vec<Unit>` 给旧流程；新增 project 提取函数或扩展函数，复用现有路径/签名/文档遍历逻辑，生成 `item_id/source_hash`。
 - `hash.rs`：保留 `stable_id`；新增 `source_hash`（SHA-256，可在 `doctor_core` 引入纯 Rust `sha2` 依赖）。
@@ -600,7 +601,7 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 
 完成标志：argon2 默认 `auto` 精确发现 `password_hash` 和 `phc`；版本号变更时相同 item/hash 的 auto 复用、changed item 重翻、manual stale 可见。
 
-实现记录：`project_deps::{resolve_reexport_dependency, discover_auto_selection}` 完成闭包发现与歧义/缺失处理；`project_sync::{compute_unit_diff, filter_auto_records}` 实现 diff、同目录过滤与跨版本 `status=ok` 复用（更新新 unit 的 `path/kind`，不复制 error）；`project::{scan_manual, compute_status_counts, project_status}` 与 `project status [--json] [--all-crates]` 输出计数、指纹状态与 inactive 历史；集成测试见 `doctor_core/tests/project_stage2.rs` 与 `doctor_cli/tests/project_status.rs`。
+实现记录：`project::deps::{resolve_reexport_dependency, discover_auto_selection}` 完成闭包发现与歧义/缺失处理；`project::sync::{compute_unit_diff, filter_auto_records}` 实现 diff、同目录过滤与跨版本 `status=ok` 复用（更新新 unit 的 `path/kind`，不复制 error）；`project::{scan_manual, compute_status_counts, project_status}` 与 `project status [--json] [--all-crates]` 输出计数、指纹状态与 inactive 历史；集成测试见 `doctor_core/tests/project_stage2.rs` 与 `doctor_cli/tests/project_status.rs`。
 
 ### 阶段 3：项目翻译与单 map
 
@@ -610,7 +611,7 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 
 完成标志：argon2 全流程用 mock/hy2-mt 跑通；228/228 单元都有有效记录；重复 translate 不重复调用模型；切换 backend + `--force` 不改变 manual 文件。
 
-实现记录：`project_translate::{translate_project_with}` 实现 active crate 选择、manual 跳过、pending 队列与 root/字典序排序、`--limit` 新模型调用额度、运行内完整 source 缓存（连同被过滤 crate 的已有 active auto 播种）、错误记录与重试、逐条 append/flush/sync 的 `.translate-journal.jsonl` 日志及正常结束/中断/崩溃恢复后的原子 auto 合并；`project_map::{map_project}` 实现有效译文解析、manual 覆盖与 manual 冲突报错、auto 冲突确定性优先级、`--strict`（含 stale manual 与 pending）及原子写 map；`project::{write_json_atomic, select_active_crates}` 提供共享原子 JSON 写入和 active crate 选择，CLI `project translate/map` 接入进度条与 Ctrl+C 后退出码 130；`MockTranslator::prefix_line` 修复空白引用行被加前缀的问题以支持真实 rustdoc 文档。测试见 `doctor_core/tests/project_stage3.rs`（14 项）、`doctor_cli/tests/project_stage3.rs`（4 项）及 `doctor_cli/tests/project_status.rs` 更新。
+实现记录：`project::translate::{translate_project_with}` 实现 active crate 选择、manual 跳过、pending 队列与 root/字典序排序、`--limit` 新模型调用额度、运行内完整 source 缓存（连同被过滤 crate 的已有 active auto 播种）、错误记录与重试、逐条 append/flush/sync 的 `.translate-journal.jsonl` 日志及正常结束/中断/崩溃恢复后的原子 auto 合并；`project::map::{map_project}` 实现有效译文解析、manual 覆盖与 manual 冲突报错、auto 冲突确定性优先级、`--strict`（含 stale manual 与 pending）及原子写 map；`project::{write_json_atomic, select_active_crates}` 提供共享原子 JSON 写入和 active crate 选择，CLI `project translate/map` 接入进度条与 Ctrl+C 后退出码 130；`MockTranslator::prefix_line` 修复空白引用行被加前缀的问题以支持真实 rustdoc 文档。测试见 `doctor_core/tests/project_stage3.rs`（14 项）、`doctor_cli/tests/project_stage3.rs`（4 项）及 `doctor_cli/tests/project_status.rs` 更新。
 
 验收实测（argon2，mock 与本地 fake OpenAI 兼容端点模拟 hy2-mt）：首轮 `project translate --backend mock` 3 个 crate 共 228 个 active unit 全部写出有效 ok 记录（208 次新模型调用、20 次 source 复用）；重复执行 0 次模型调用、228 条 existing 复用、0 条改写；在复制项目加入人工修订后分别执行 `--backend mock --force` 与 `--backend hy2-mt --force`（本地 fake endpoint 返回原文），两次均 228/228 有效且 `manual/argon2.jsonl` 字节不变（hy2-mt 重写 227 条 auto，被 manual 覆盖的 1 条 auto 保留原记录，manual 独立生效），`project map --strict` 输出 208 条 map；`project map` 生成的 `translations.map.json` 赋给 `RUSTDOCTOR_TRANSLATIONS` 后由 patched rustdoc 生成 argon2 文档，`check-html` 检查 46 个 HTML 文件、4504 个链接，0 issue；`cargo test --workspace --no-fail-fast` 与 `cargo fmt --all -- --check` 全部通过。
 
@@ -621,11 +622,13 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 - 补充 fixture/集成测试、README 使用说明（含从项目读 map 并设置 `RUSTDOCTOR_TRANSLATIONS` 的步骤）、Windows 路径测试。
 - 评估是否增加 `project render` / `project export`，默认不阻塞主线。
 
-实现记录：`project_review::{review_list, review_set, review_clear}` 实现 `ReviewState`/`ReviewEntry`/`ReviewListReport` 与全状态计数摘要；`--item` 支持当前 unit 的 `item_id` 或 `path`，path 多候选要求 `--kind` 或 `item_id` 并列出候选，kind 不匹配、未知 item、非 active/未知 crate 均报错；`list` 按有效状态归类 `pending/error`（manual 优先，其次 `status=ok` 的 auto），按 active crate 当前 units 视角归类 manual `active/stale/obsolete`，并从 `ManualConflict` 详情展示 `conflict`；`set` 自动填充当前 unit 字段，严格读取现有 manual 后按 `(item_id, source_hash)` 更新/追加并原子写回共享 `manual/<crate_name>.jsonl`，拒绝空白译文，支持 `--accept-auto` 复制匹配的 `status=ok` 非空 auto；`clear` 默认删除当前 `source_hash`、`--source-hash` 删除指定历史版本，无匹配时报错并列出该 item 可用 hash，保留其他记录与跨版本共享记录。CLI `project review list/set/clear` 接入 clap 参数校验、互斥输入来源、`--translation-file`/`--stdin` 读取 UTF-8 并仅去除末尾单个换行、人读摘要与 JSON 输出，更新项目/评审 usage 与 help。
+实现记录：`project::review::{review_list, review_set, review_clear}` 实现 `ReviewState`/`ReviewEntry`/`ReviewListReport` 与全状态计数摘要；`--item` 支持当前 unit 的 `item_id` 或 `path`，path 多候选要求 `--kind` 或 `item_id` 并列出候选，kind 不匹配、未知 item、非 active/未知 crate 均报错；`list` 按有效状态归类 `pending/error`（manual 优先，其次 `status=ok` 的 auto），按 active crate 当前 units 视角归类 manual `active/stale/obsolete`，并从 `ManualConflict` 详情展示 `conflict`；`set` 自动填充当前 unit 字段，严格读取现有 manual 后按 `(item_id, source_hash)` 更新/追加并原子写回共享 `manual/<crate_name>.jsonl`，拒绝空白译文，支持 `--accept-auto` 复制匹配的 `status=ok` 非空 auto；`clear` 默认删除当前 `source_hash`、`--source-hash` 删除指定历史版本，无匹配时报错并列出该 item 可用 hash，保留其他记录与跨版本共享记录。CLI `project review list/set/clear` 接入 clap 参数校验、互斥输入来源、`--translation-file`/`--stdin` 读取 UTF-8 并仅去除末尾单个换行、人读摘要与 JSON 输出，更新项目/评审 usage 与 help。
 
-工程化收尾：`project::{ManualConflict, ManualScan::conflict_details, format_manual_conflict}` 保留冲突文件、冲突行/接受行、双方译文与修复建议；`project_map` 的 manual 冲突错误与 `--strict` fatal error 汇总增强为含错误数量、编号列表、修复建议及 `ERROR_DETAIL_LIMIT=20`/`... and N more` 明细截断，失败时仍不创建或覆盖目标 map；`project status --json` 的 warning 同步携带冲突文件/行号/修复建议；同步/翻译警告复用统一冲突格式。README 补充 `project init/sync/translate/status/review/map` 工作流、人工审阅示例（含 `--accept-auto`、历史 `--source-hash` 清理）以及从 `<project>/translations.map.json` 读取 map 并设置 `RUSTDOCTOR_TRANSLATIONS` 配合 patched rustdoc/`check-html` 的 bash 与 PowerShell 步骤。
+工程化收尾：`project::{ManualConflict, ManualScan::conflict_details, format_manual_conflict}` 保留冲突文件、冲突行/接受行、双方译文与修复建议；`project::map` 的 manual 冲突错误与 `--strict` fatal error 汇总增强为含错误数量、编号列表、修复建议及 `ERROR_DETAIL_LIMIT=20`/`... and N more` 明细截断，失败时仍不创建或覆盖目标 map；`project status --json` 的 warning 同步携带冲突文件/行号/修复建议；同步/翻译警告复用统一冲突格式。README 补充 `project init/sync/translate/status/review/map` 工作流、人工审阅示例（含 `--accept-auto`、历史 `--source-hash` 清理）以及从 `<project>/translations.map.json` 读取 map 并设置 `RUSTDOCTOR_TRANSLATIONS` 配合 patched rustdoc/`check-html` 的 bash 与 PowerShell 步骤。
 
 测试与验收：新增 `doctor_core/tests/project_review.rs`（6 项，覆盖 list 全状态/过滤/JSON/冲突详情、set 更新与 `--accept-auto`、跨版本共享 manual 与列表视角、clear 当前/历史 hash 与其他记录保留、Unicode/空格路径及非法 manual 文件、map `--strict` 错误详情截断与旧 map 保留）与 `doctor_cli/tests/project_review.rs`（4 项，覆盖 CLI list/JSON/状态过滤、set 全输入来源与校验、clear 默认/历史 hash、跨版本共享 manual、Windows 空格/Unicode 路径、map `--strict` 明细/不覆盖旧文件及 status JSON warning）；更新 `cli_clap.rs`、`project_stage3.rs`、`project_status.rs` 中对 `project review` 的旧占位断言。`cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` 全部 145 项测试通过（含既有 doctor_core/doctor_cli/doctor_gui 回归）。argon2 实测：`out/argon2-stage3-project` 上 `project map --strict` 输出 208 条 map、228 个 active unit、0 跳过/0 stale；`out/argon2-stage3-force-project` 上 `project review list --json` 报告 3 个 crate、1 条 active manual、0 conflict，`project map --strict` 输出 208 条、manual coverage 1；在 argon2 项目临时副本上对首个 unit 执行 `--accept-auto`、人工覆盖 `set` 与 `clear`，manual 记录从 0→1→1→0，`project map --strict` 保持 208 条且人工覆盖值生效。
+
+模块整理：project 相关实现从顶层 `project_*.rs` 文件重构为 `doctor_core/src/project.rs` + `doctor_core/src/project/{deps,map,review,sync,translate}.rs` 模块包（Rust 2018 布局，不使用 `mod.rs`）；`lib.rs` 仅保留 `pub mod project;`，子模块通过 `doctor_core::project::{deps,map,review,sync,translate}` 访问，`project::sync` 与 CLI/集成测试引用同步更新。
 
 `project render` / `project export` 评估结论：阶段 4 不新增这两个命令。`project map` 生成的 `<project>/translations.map.json` 已可直接交给 patched rustdoc 渲染 HTML，并可由现有 `check-html` 校验；`project render` 需要站点目录、版本路由与页面布局策略，与阶段 5 的 `archive site build` 强耦合；`project export` 涉及 catalog/归档仓库打包格式，也应在阶段 5 多 root 共享 store 确定后设计。保持当前 CLI 面（`init/sync/translate/status/review/map`）可避免过早冻结导出/渲染接口，不阻塞阶段 4 与阶段 5 主线。
 

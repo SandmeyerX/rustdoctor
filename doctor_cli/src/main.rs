@@ -12,20 +12,20 @@ use std::time::Duration;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, Parser, Subcommand};
 use doctor_core::map::TranslationRecord;
-use doctor_core::project::{
-    DepMode, DepsConfig, absolute_path, path_to_stored, preview_text, project_status,
-};
-use doctor_core::project_map::{ProjectMapOptions, map_project};
-use doctor_core::project_review::{
+use doctor_core::project::map::{ProjectMapOptions, map_project};
+use doctor_core::project::review::{
     ReviewClearOptions, ReviewEntry, ReviewListOptions, ReviewSetOptions, ReviewState,
     ReviewTranslationInput, review_clear, review_list, review_set,
 };
-use doctor_core::project_sync::{SyncReport, TargetOverrides};
-use doctor_core::project_translate::{
+use doctor_core::project::sync::{SyncReport, TargetOverrides, init_project, sync_project};
+use doctor_core::project::translate::{
     ProjectTranslateOptions, TranslateProgress, translate_project_with,
 };
+use doctor_core::project::{
+    DepMode, DepsConfig, absolute_path, path_to_stored, preview_text, project_status,
+};
 use doctor_core::translate::{HyMT2Translator, MockTranslator, OpenAiTranslator, Translator};
-use doctor_core::{bench, builtin_docs, extract, html, map, md, project_sync, translate};
+use doctor_core::{bench, builtin_docs, extract, html, map, md, translate};
 use indicatif::{ProgressBar, ProgressStyle};
 
 const DEFAULT_BACKEND: &str = "mock";
@@ -1126,7 +1126,7 @@ fn cmd_project_init(args: ProjectInitArgs) -> Result<(), String> {
     let manifest_abs = absolute_path(Path::new(&manifest_path))?;
     let overrides = build_target_overrides(&args.target, Some(manifest_abs), Some(package))?;
     let out_abs = absolute_path(Path::new(&out))?;
-    let report = project_sync::init_project(&out_abs, &overrides)?;
+    let report = init_project(&out_abs, &overrides)?;
     print_sync_report("initialized", &out_abs, &report);
     Ok(())
 }
@@ -1142,7 +1142,7 @@ fn cmd_project_sync(args: ProjectSyncArgs) -> Result<(), String> {
         .transpose()?;
     let overrides =
         build_target_overrides(&args.target, manifest_path, args.target.package.clone())?;
-    let report = project_sync::sync_project(&project_abs, &overrides, args.force)?;
+    let report = sync_project(&project_abs, &overrides, args.force)?;
     print_sync_report("synced", &project_abs, &report);
     Ok(())
 }

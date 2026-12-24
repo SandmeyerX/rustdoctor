@@ -3,15 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use doctor_core::hash::source_hash;
+use doctor_core::project::map::{ProjectMapOptions, map_project};
+use doctor_core::project::review::{
+    ReviewClearOptions, ReviewListOptions, ReviewSetOptions, ReviewState, ReviewTranslationInput,
+    review_clear, review_list, review_set,
+};
 use doctor_core::project::{
     AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig, MANIFEST_FORMAT_VERSION,
     Manifest, ManualRecord, ProjectUnit, SelectedBy, TargetConfig, auto_path, manual_path,
     read_manual, units_path, write_auto, write_manifest, write_manual, write_project_units,
-};
-use doctor_core::project_map::{ProjectMapOptions, map_project};
-use doctor_core::project_review::{
-    ReviewClearOptions, ReviewListOptions, ReviewSetOptions, ReviewState, ReviewTranslationInput,
-    review_clear, review_list, review_set,
 };
 
 fn crate_entry(
@@ -158,7 +158,7 @@ fn set_text(
     kind: Option<&str>,
     translation: &str,
     note: Option<&str>,
-) -> Result<doctor_core::project_review::ReviewSetReport, String> {
+) -> Result<doctor_core::project::review::ReviewSetReport, String> {
     review_set(
         project,
         &ReviewSetOptions {
@@ -177,7 +177,7 @@ fn clear(
     item: &str,
     kind: Option<&str>,
     source_hash: Option<&str>,
-) -> Result<doctor_core::project_review::ReviewClearReport, String> {
+) -> Result<doctor_core::project::review::ReviewClearReport, String> {
     review_clear(
         project,
         &ReviewClearOptions {
@@ -315,7 +315,7 @@ fn review_list_classifies_states_filters_and_reports_json() {
     assert_eq!(report.state, ReviewState::All);
     assert_eq!(
         report.counts,
-        doctor_core::project_review::ReviewCounts {
+        doctor_core::project::review::ReviewCounts {
             active: 2,
             stale: 1,
             obsolete: 1,

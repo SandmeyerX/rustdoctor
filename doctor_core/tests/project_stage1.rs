@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use doctor_core::project::sync::{SyncReport, TargetOverrides, init_project, sync_project};
 use doctor_core::project::{
     DepMode, DepsConfig, ProjectUnit, manifest_path, read_manifest, read_project_units, units_path,
 };
-use doctor_core::project_sync::{SyncReport, TargetOverrides, init_project, sync_project};
 
 fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {

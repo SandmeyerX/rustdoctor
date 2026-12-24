@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 use doctor_core::extract::Unit;
 use doctor_core::hash::source_hash;
 use doctor_core::html;
+use doctor_core::project::map::{ProjectMapOptions, map_project};
+use doctor_core::project::translate::{
+    ProjectTranslateOptions, translate_project, translate_project_with,
+};
 use doctor_core::project::{
     AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig, MANIFEST_FORMAT_VERSION,
     Manifest, ManualRecord, ProjectUnit, SelectedBy, TargetConfig, auto_path,
     extract_project_units, manual_path, read_auto, units_path, write_auto, write_manifest,
     write_manual, write_project_units,
-};
-use doctor_core::project_map::{ProjectMapOptions, map_project};
-use doctor_core::project_translate::{
-    ProjectTranslateOptions, translate_project, translate_project_with,
 };
 use doctor_core::translate::{MockTranslator, Translator};
 

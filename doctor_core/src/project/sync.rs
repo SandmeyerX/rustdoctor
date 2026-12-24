@@ -1,6 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::project::deps::{
+    DocFingerprintInput, FeatureMode, MetadataGraph, MetadataRequest, PackageInfo,
+    RustdocGenerateRequest, Selection, assign_crate_keys, compute_doc_fingerprint,
+    discover_auto_selection, find_root_package, generate_rustdoc_json, load_metadata,
+    resolve_host_triple, rustdoc_info, select_packages,
+};
 use crate::project::{
     self, AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig,
     MANIFEST_FORMAT_VERSION, Manifest, ProjectUnit, SelectedBy, TargetConfig, absolute_path,
@@ -8,12 +14,6 @@ use crate::project::{
     manifest_path, manual_path, path_to_stored, read_auto, read_manifest, read_project_units,
     relative_path, resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
     validate_target_config, write_auto, write_manifest, write_project_units,
-};
-use crate::project_deps::{
-    DocFingerprintInput, FeatureMode, MetadataGraph, MetadataRequest, PackageInfo,
-    RustdocGenerateRequest, Selection, assign_crate_keys, compute_doc_fingerprint,
-    discover_auto_selection, find_root_package, generate_rustdoc_json, load_metadata,
-    resolve_host_triple, rustdoc_info, select_packages,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -873,7 +873,7 @@ fn run_sync(
 /// This helper is used by unit tests to exercise selection independently of the
 /// expensive rustdoc step.
 pub fn selection_snapshot(
-    graph: &crate::project_deps::MetadataGraph,
+    graph: &crate::project::deps::MetadataGraph,
     root_spec: &str,
     deps: &DepsConfig,
 ) -> Result<(Selection, BTreeMap<String, String>), String> {
