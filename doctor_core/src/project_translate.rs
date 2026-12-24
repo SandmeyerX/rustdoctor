@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::extract::Unit;
 use crate::project::{
-    AutoRecord, AutoStatus, Manifest, ProjectUnit, absolute_path, auto_path, manual_path,
-    read_auto, read_manifest, read_project_units, scan_manual, select_active_crates, units_path,
-    validate_auto_record, write_auto,
+    AutoRecord, AutoStatus, Manifest, ProjectUnit, absolute_path, auto_path,
+    format_manual_conflict, manual_path, read_auto, read_manifest, read_project_units, scan_manual,
+    select_active_crates, units_path, validate_auto_record, write_auto,
 };
 use crate::translate::{Translator, translate_unit};
 
@@ -157,8 +157,24 @@ pub fn translate_project_with(
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
+                let first = scan
+                    .conflict_details
+                    .first()
+                    .map(|conflict| format_manual_conflict(&manual_file, conflict))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} has {} conflicting duplicate record(s)",
+                            manual_file.display(),
+                            scan.conflicts
+                        )
+                    });
+                let more = if scan.conflicts > 1 {
+                    format!("; ... and {} more conflict(s)", scan.conflicts - 1)
+                } else {
+                    String::new()
+                };
                 warnings.push(format!(
-                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); keeping the first record and skipping conflicting duplicates",
+                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); keeping the first record and skipping conflicting duplicates: {first}{more}",
                     entry.crate_name,
                     manual_file.display(),
                     scan.conflicts

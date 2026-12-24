@@ -203,15 +203,31 @@ pub struct ManualRecord {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualConflict {
+    pub item_id: String,
+    pub path: String,
+    pub kind: String,
+    pub source_hash: String,
+    pub source: String,
+    pub translation: String,
+    pub note: Option<String>,
+    pub accepted_translation: String,
+    pub line: usize,
+    pub accepted_line: usize,
+}
+
 /// Result of scanning a shared manual file.
 ///
 /// `records` keeps the first valid record per `(item_id, source_hash)` key.
 /// Duplicate records for the same key with different translations are counted
-/// in `conflicts` instead of being returned as usable records.
+/// in `conflicts` and described in `conflict_details` instead of being returned
+/// as usable records.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManualScan {
     pub records: Vec<ManualRecord>,
     pub conflicts: usize,
+    pub conflict_details: Vec<ManualConflict>,
 }
 
 /// Counts derived from a crate's current units, matching auto records, and
@@ -841,6 +857,7 @@ fn parse_manual(path: &Path, allow_conflicts: bool) -> Result<ManualScan, String
     let mut seen: HashMap<(String, String), (usize, ManualRecord)> = HashMap::new();
     let mut out: Vec<ManualRecord> = Vec::new();
     let mut conflicts = 0usize;
+    let mut conflict_details: Vec<ManualConflict> = Vec::new();
     for (line, record) in records {
         validate_manual_record(&record)
             .map_err(|error| format!("{}:{line}: {error}", path.display()))?;
@@ -849,10 +866,22 @@ fn parse_manual(path: &Path, allow_conflicts: bool) -> Result<ManualScan, String
             if previous.translation != record.translation {
                 if allow_conflicts {
                     conflicts += 1;
+                    conflict_details.push(ManualConflict {
+                        item_id: record.item_id.clone(),
+                        path: record.path.clone(),
+                        kind: record.kind.clone(),
+                        source_hash: record.source_hash.clone(),
+                        source: record.source.clone(),
+                        translation: record.translation.clone(),
+                        note: record.note.clone(),
+                        accepted_translation: previous.translation.clone(),
+                        line,
+                        accepted_line: *previous_line,
+                    });
                     continue;
                 }
                 return Err(format!(
-                    "{}:{line}: manual conflict for item {} / {}: translation differs from line {previous_line}",
+                    "{}:{line}: manual conflict for item {} / {}: translation differs from line {previous_line}; fix: remove line {line} or make both translations identical, then rerun",
                     path.display(),
                     record.item_id,
                     record.source_hash
@@ -866,6 +895,7 @@ fn parse_manual(path: &Path, allow_conflicts: bool) -> Result<ManualScan, String
     Ok(ManualScan {
         records: out,
         conflicts,
+        conflict_details,
     })
 }
 
@@ -874,23 +904,69 @@ fn validate_manual_record(record: &ManualRecord) -> Result<(), String> {
         || record.path.trim().is_empty()
         || record.kind.trim().is_empty()
     {
-        return Err("manual record is missing required identity fields".to_string());
+        return Err(
+            "manual record is missing required identity fields (fill in item_id/path/kind or remove the record)"
+                .to_string(),
+        );
     }
     validate_source_hash_format(&record.source_hash)?;
     if record.translation.trim().is_empty() {
         return Err(format!(
-            "manual translation for item {} must not be blank",
+            "manual translation for item {} must not be blank (remove the record or provide a translation)",
             record.item_id
         ));
     }
     let actual = source_hash(&record.source);
     if actual != record.source_hash {
         return Err(format!(
-            "source_hash mismatch for item {}: recorded {}, computed {} (check source/source_hash; do not hand-edit the hash)",
+            "source_hash mismatch for item {}: recorded {}, computed {} (fix: restore the source text that matches the recorded hash, or update both source and source_hash deliberately; do not hand-edit the hash alone)",
             record.item_id, record.source_hash, actual
         ));
     }
     Ok(())
+}
+
+/// Format one duplicate-key manual conflict with the file, line numbers and a
+/// concrete repair hint. Shared by status/review/map diagnostics.
+pub fn format_manual_conflict(manual_file: &Path, conflict: &ManualConflict) -> String {
+    format!(
+        "{}:{}: item {} path {} [{}] source_hash {} has conflicting duplicate translation {} (accepted at line {}: {}); fix: remove line {} or make both translations identical, then rerun",
+        manual_file.display(),
+        conflict.line,
+        conflict.item_id,
+        conflict.path,
+        conflict.kind,
+        conflict.source_hash,
+        preview_text(&conflict.translation, 60),
+        conflict.accepted_line,
+        preview_text(&conflict.accepted_translation, 60),
+        conflict.line
+    )
+}
+
+/// Short escaped preview of text for diagnostics.
+pub fn preview_text(value: &str, max_chars: usize) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    let mut out = String::new();
+    let mut chars = escaped.chars();
+    for _ in 0..max_chars {
+        let Some(ch) = chars.next() else {
+            return format!("\"{out}\"");
+        };
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    format!("\"{out}\"")
 }
 
 pub fn write_manual(path: &Path, records: &[ManualRecord]) -> Result<(), String> {
@@ -1005,8 +1081,24 @@ pub fn project_status(project_dir: &Path, include_inactive: bool) -> Result<Proj
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
+                let first = scan
+                    .conflict_details
+                    .first()
+                    .map(|conflict| format_manual_conflict(&manual_file, conflict))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} has {} conflicting duplicate record(s)",
+                            manual_file.display(),
+                            scan.conflicts
+                        )
+                    });
+                let more = if scan.conflicts > 1 {
+                    format!("; ... and {} more conflict(s)", scan.conflicts - 1)
+                } else {
+                    String::new()
+                };
                 warnings.push(format!(
-                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map",
+                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map: {first}{more}",
                     entry.crate_name,
                     manual_file.display(),
                     scan.conflicts

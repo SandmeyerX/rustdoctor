@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::project::{
-    AutoRecord, AutoStatus, ManualRecord, absolute_path, auto_path, manual_path, read_auto,
-    read_manifest, read_project_units, scan_manual, select_active_crates, units_path,
-    write_json_atomic,
+    AutoRecord, AutoStatus, ManualRecord, absolute_path, auto_path, format_manual_conflict,
+    manual_path, read_auto, read_manifest, read_project_units, scan_manual, select_active_crates,
+    units_path, write_json_atomic,
 };
 
 const WARNINGS_LIMIT: usize = 200;
 const ERROR_DETAIL_LIMIT: usize = 20;
+const FATAL_ERROR_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMapOptions {
@@ -130,8 +131,23 @@ pub fn map_project(
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
+                let details = scan
+                    .conflict_details
+                    .iter()
+                    .take(ERROR_DETAIL_LIMIT)
+                    .map(|conflict| format_manual_conflict(&manual_file, conflict))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let more = if scan.conflict_details.len() > ERROR_DETAIL_LIMIT {
+                    format!(
+                        "; ... and {} more conflict(s) not shown",
+                        scan.conflict_details.len() - ERROR_DETAIL_LIMIT
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(format!(
-                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); resolve manual conflicts before building the project map",
+                    "crate {}: shared manual file {} has {} conflicting duplicate record(s); fix the duplicate entries in the shared manual file before building the project map: {details}{more}",
                     entry.crate_name,
                     manual_file.display(),
                     scan.conflicts
@@ -275,14 +291,14 @@ pub fn map_project(
     if options.strict {
         if stale_manual > 0 {
             fatal_errors.push(format!(
-                "--strict: {} stale manual record(s) found in active crates: {}",
+                "--strict: {} stale manual record(s) found in active crates: {}; fix: inspect with `project review list --state stale` and update or clear intended records with `project review set/clear` (stale records are not used by the map)",
                 stale_manual,
                 summarize_details(&stale_details)
             ));
         }
         if pending_units > 0 {
             fatal_errors.push(format!(
-                "--strict: {} active unit(s) have no valid translation: {}",
+                "--strict: {} active unit(s) have no valid translation: {}; fix: run `project translate` or set a manual translation via `project review set`",
                 pending_units,
                 summarize_details(&pending_details)
             ));
@@ -290,7 +306,7 @@ pub fn map_project(
     }
 
     if !fatal_errors.is_empty() {
-        return Err(fatal_errors.join("\n"));
+        return Err(format_fatal_errors(&out_path, &fatal_errors));
     }
 
     write_json_atomic(&out_path, &map)?;
@@ -453,4 +469,22 @@ fn summarize_strings(parts: &[String]) -> String {
 
 fn summarize_details(details: &[String]) -> String {
     summarize_strings(details)
+}
+
+fn format_fatal_errors(out_path: &Path, errors: &[String]) -> String {
+    let mut out = format!(
+        "project map failed with {} error(s); {} was not written or overwritten",
+        errors.len(),
+        out_path.display()
+    );
+    for (index, error) in errors.iter().take(FATAL_ERROR_LIMIT).enumerate() {
+        out.push_str(&format!("\n  {}. {error}", index + 1));
+    }
+    if errors.len() > FATAL_ERROR_LIMIT {
+        out.push_str(&format!(
+            "\n  ... and {} more error(s) not shown; fix the above and rerun",
+            errors.len() - FATAL_ERROR_LIMIT
+        ));
+    }
+    out
 }

@@ -1,7 +1,7 @@
 # 依赖文档翻译项目设计
 
 日期：2026-12-21
-状态：阶段 0–3 已实现（`project init/sync/status/translate/map`、auto 重导出发现、增量 diff、跨版本复用、状态统计、多 crate 翻译与单 map 合成）；阶段 4+ 待实现（`project review`、第 15 节归档仓库与 GitHub Actions 方案）
+状态：阶段 0–4 已实现（`project init/sync/status/translate/map/review`、auto 重导出发现、增量 diff、跨版本复用、状态统计、多 crate 翻译与单 map 合成、人工审阅/共享 manual/冲突详情与 `--strict` 收尾）；阶段 5 待实现（归档仓库、catalog、站点构建与 GitHub Actions 方案）
 
 ## 1. 目标与边界
 
@@ -621,6 +621,14 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 - 补充 fixture/集成测试、README 使用说明（含从项目读 map 并设置 `RUSTDOCTOR_TRANSLATIONS` 的步骤）、Windows 路径测试。
 - 评估是否增加 `project render` / `project export`，默认不阻塞主线。
 
+实现记录：`project_review::{review_list, review_set, review_clear}` 实现 `ReviewState`/`ReviewEntry`/`ReviewListReport` 与全状态计数摘要；`--item` 支持当前 unit 的 `item_id` 或 `path`，path 多候选要求 `--kind` 或 `item_id` 并列出候选，kind 不匹配、未知 item、非 active/未知 crate 均报错；`list` 按有效状态归类 `pending/error`（manual 优先，其次 `status=ok` 的 auto），按 active crate 当前 units 视角归类 manual `active/stale/obsolete`，并从 `ManualConflict` 详情展示 `conflict`；`set` 自动填充当前 unit 字段，严格读取现有 manual 后按 `(item_id, source_hash)` 更新/追加并原子写回共享 `manual/<crate_name>.jsonl`，拒绝空白译文，支持 `--accept-auto` 复制匹配的 `status=ok` 非空 auto；`clear` 默认删除当前 `source_hash`、`--source-hash` 删除指定历史版本，无匹配时报错并列出该 item 可用 hash，保留其他记录与跨版本共享记录。CLI `project review list/set/clear` 接入 clap 参数校验、互斥输入来源、`--translation-file`/`--stdin` 读取 UTF-8 并仅去除末尾单个换行、人读摘要与 JSON 输出，更新项目/评审 usage 与 help。
+
+工程化收尾：`project::{ManualConflict, ManualScan::conflict_details, format_manual_conflict}` 保留冲突文件、冲突行/接受行、双方译文与修复建议；`project_map` 的 manual 冲突错误与 `--strict` fatal error 汇总增强为含错误数量、编号列表、修复建议及 `ERROR_DETAIL_LIMIT=20`/`... and N more` 明细截断，失败时仍不创建或覆盖目标 map；`project status --json` 的 warning 同步携带冲突文件/行号/修复建议；同步/翻译警告复用统一冲突格式。README 补充 `project init/sync/translate/status/review/map` 工作流、人工审阅示例（含 `--accept-auto`、历史 `--source-hash` 清理）以及从 `<project>/translations.map.json` 读取 map 并设置 `RUSTDOCTOR_TRANSLATIONS` 配合 patched rustdoc/`check-html` 的 bash 与 PowerShell 步骤。
+
+测试与验收：新增 `doctor_core/tests/project_review.rs`（6 项，覆盖 list 全状态/过滤/JSON/冲突详情、set 更新与 `--accept-auto`、跨版本共享 manual 与列表视角、clear 当前/历史 hash 与其他记录保留、Unicode/空格路径及非法 manual 文件、map `--strict` 错误详情截断与旧 map 保留）与 `doctor_cli/tests/project_review.rs`（4 项，覆盖 CLI list/JSON/状态过滤、set 全输入来源与校验、clear 默认/历史 hash、跨版本共享 manual、Windows 空格/Unicode 路径、map `--strict` 明细/不覆盖旧文件及 status JSON warning）；更新 `cli_clap.rs`、`project_stage3.rs`、`project_status.rs` 中对 `project review` 的旧占位断言。`cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` 全部 145 项测试通过（含既有 doctor_core/doctor_cli/doctor_gui 回归）。argon2 实测：`out/argon2-stage3-project` 上 `project map --strict` 输出 208 条 map、228 个 active unit、0 跳过/0 stale；`out/argon2-stage3-force-project` 上 `project review list --json` 报告 3 个 crate、1 条 active manual、0 conflict，`project map --strict` 输出 208 条、manual coverage 1；在 argon2 项目临时副本上对首个 unit 执行 `--accept-auto`、人工覆盖 `set` 与 `clear`，manual 记录从 0→1→1→0，`project map --strict` 保持 208 条且人工覆盖值生效。
+
+`project render` / `project export` 评估结论：阶段 4 不新增这两个命令。`project map` 生成的 `<project>/translations.map.json` 已可直接交给 patched rustdoc 渲染 HTML，并可由现有 `check-html` 校验；`project render` 需要站点目录、版本路由与页面布局策略，与阶段 5 的 `archive site build` 强耦合；`project export` 涉及 catalog/归档仓库打包格式，也应在阶段 5 多 root 共享 store 确定后设计。保持当前 CLI 面（`init/sync/translate/status/review/map`）可避免过早冻结导出/渲染接口，不阻塞阶段 4 与阶段 5 主线。
+
 ### 阶段 5：归档仓库与 GitHub Pages
 
 - 增加 catalog、多 root 共享 crate store / 共享 manual 的 archive 层。
@@ -658,7 +666,7 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 4. **本地源码指纹成本**：path/git 包需要对源文件做内容哈希，首次较慢；后续可增加 `--no-source-hash` 或 Cargo 校验器优化，但首版以正确性为先。
 5. **多版本同时 active**：同一个 crate_name 可同时存在多个 semver 版本和 feature variant，各自有独立 units/auto 目录，共享一份 `manual/<crate_name>.jsonl`；同一 manual 记录对一个版本 active、对另一个版本 stale/obsolete 是正常的，map 仍按原文合并，冲突提示会列出具体版本。极端多版本并存场景需要人工核对。
 6. **rustdoc JSON 生成依赖 nightly Cargo/rustdoc 的 unstable 能力**：`-Z unstable-options --output-format json` 与外部依赖的 `-Z avoid-dev-deps`、`resolver.lockfile-path` 与现有流程一致地要求 nightly；不改变 patched rustdoc 补丁本身。
-7. **未包含 GUI/渲染/Eval 整合**：这些可以在 project 数据格式稳定后作为独立阶段接入；渲染由第 15 节的归档 site build 承载。
+7. **未包含 GUI/渲染/Eval 整合**：这些可以在 project 数据格式稳定后作为独立阶段接入；阶段 4 评估后未增加 `project render`/`project export`，文档渲染继续由 patched rustdoc 读取 `project map` 的结果，归档站点构建/导出由第 15 节的 `archive site build` 与 catalog/archive 层承载。
 
 ## 15. 归档仓库与 GitHub Actions
 

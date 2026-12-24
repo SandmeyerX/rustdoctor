@@ -68,10 +68,11 @@ fn clap_help_and_unknown_command_dispatch_preserve_cli_contract() {
     assert!(output.status.success(), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(
-        text.contains("rustdoctor project <init|sync|translate|status|map>"),
+        text.contains("rustdoctor project <init|sync|translate|status|map|review>"),
         "{text}"
     );
     assert!(text.contains("project map"), "{text}");
+    assert!(text.contains("project review"), "{text}");
 
     for args in [
         &["project", "--help"][..],
@@ -82,8 +83,9 @@ fn clap_help_and_unknown_command_dispatch_preserve_cli_contract() {
         assert!(output.status.success(), "{}", stderr(&output));
         let text = stdout(&output);
         assert!(text.contains("project translate"), "{text}");
+        assert!(text.contains("project review"), "{text}");
         assert!(text.contains("--strict"), "{text}");
-        assert!(!text.contains("review"), "{text}");
+        assert!(text.contains("review"), "{text}");
     }
 
     let output = run_cli(&["project", "translate", "--help"]);
@@ -100,10 +102,24 @@ fn clap_help_and_unknown_command_dispatch_preserve_cli_contract() {
         &run_cli(&["project", "wat"]),
         "unknown project subcommand: wat",
     );
-    assert_failure_contains(
-        &run_cli(&["project", "review"]),
-        "project review is not implemented",
+
+    let output = run_cli(&["project", "review"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("rustdoctor project review <list|set|clear>"),
+        "{text}"
     );
+    assert!(text.contains("project review list"), "{text}");
+    assert!(text.contains("--accept-auto"), "{text}");
+
+    let output = run_cli(&["project", "review", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("list"), "{text}");
+    assert!(text.contains("set"), "{text}");
+    assert!(text.contains("clear"), "{text}");
+    assert!(text.contains("--state"), "{text}");
 }
 
 #[test]

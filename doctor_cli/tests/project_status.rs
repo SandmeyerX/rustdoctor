@@ -219,10 +219,37 @@ fn project_status_cli_reports_counts_json_and_all_crates() {
         "default map output missing"
     );
 
-    let output = run_cli(&["project", "review", "--project", &project_arg]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("not implemented"), "{stderr}");
+    let output = run_cli(&[
+        "project",
+        "review",
+        "list",
+        "--project",
+        &project_arg,
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["counts"]["active"], 1);
+    assert_eq!(report["counts"]["total"], 1);
+    assert_eq!(report["counts"]["pending"], 0);
+
+    let output = run_cli(&[
+        "project",
+        "review",
+        "list",
+        "--project",
+        &project_arg,
+        "--state",
+        "stale",
+    ]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("state=stale"), "{text}");
+    assert!(text.contains("0 matching entries"), "{text}");
 
     let _ = fs::remove_dir_all(&project);
 }

@@ -29,8 +29,8 @@ flowchart LR
 
 | 部分 | 状态 |
 |---|---|
-| `doctor_cli` | 可用命令：extract / translate / eval / map / check-html / run / debug |
-| `doctor_core` | 可用：提取、Markdown 保护、翻译后端、map、结构性检查 |
+| `doctor_cli` | 可用命令：extract / translate / eval / map / check-html / run / debug / project（init/sync/translate/status/review/map） |
+| `doctor_core` | 可用：提取、Markdown 保护、翻译后端、map、结构性检查、依赖 crate 翻译项目与人工审阅 |
 | `doctor_gui` | ⚠️WIP：实现性可用，基于 gpui-kit 实现界面，还在开发中 |
 | 翻译后端 | `openai` / `hy2-mt` 可接入本地或远程 OpenAI 兼容服务；`mock` 用于测试 |
 | benchmark | ⚠️WIP：实验性可用，L0 结构 gate + chrF++ 回归信号，还在实验中 |
@@ -46,6 +46,7 @@ flowchart LR
 - **长文档切分**：按 UTF-8 字符边界切分，支持传入 `--max-chars` 控制单次请求大小。
 - **格式校验与重试**：检查占位符是否缺失、越界或重复；块级占位符不允许重复，inline 占位符允许重复；空译文或结构损坏时自动重试一次。
 - **增量翻译**：翻译时支持传入 `--existing` 复用已正常翻译的译文；中断前会保存已完成译文。
+- **依赖翻译项目**：`project init/sync/translate/status/review/map` 管理 root 与依赖 crate 的增量翻译、跨版本翻译复用、共享 `manual/<crate_name>.jsonl` 人工修订和单 map 合成；支持冲突报告、`--strict` 校验与人工审阅状态机。
 - **HTML 检查**：`check-html` 检查重复 id、页内/跨页锚点与缺失相对链接，支持 percent-encoded fragment 和源码行号范围，忽略 `script`/`style` 内容。
 - **多种翻译后端**：`mock`、`openai`、`hy2-mt` 等，并易于拓展。
 
@@ -179,6 +180,116 @@ $env:OPENAI_API_KEY = "..."
 --existing out/ryu-hy.jsonl
 ```
 
+## 依赖 crate 翻译项目
+
+旧的文件式流程（`extract / translate / map`）适合单 crate 实验；需要同时维护 root 与依赖 crate、在版本升级时复用译文、并安全地管理人工修订时，使用 `project` 流程。项目目录通常包含 `manifest.json`、`crates/<crate_key>/{units.jsonl,auto.jsonl}`，以及按 crate 名共享的 `manual/<crate_name>.jsonl`。
+
+### 1. 初始化与同步
+
+```bash
+cargo run -p doctor_cli -- project init \
+  --manifest-path <Cargo.toml> \
+  --package <package-spec> \
+  --out out/my-project \
+  [--deps auto|all|list|none] \
+  [--dep <name[@version]>]... \
+  [--features <a,b>] \
+  [--target-dir out/my-project/target]
+```
+
+- 默认 `--deps auto`：通过 `Use -> paths -> external_crates` 闭包自动发现可重导出的依赖；有歧义或漏发现时用 `--deps all` 或 `--deps list --dep <name[@version]>` 兜底。
+- 已有项目用 `project sync --project out/my-project` 重新解析依赖图并增量同步；`--force` 强制重新生成并提取 rustdoc JSON。
+- `sync` 只更新 `manifest.json`、变化的 `units.jsonl` 和过滤后的 `auto.jsonl`，永不写入或复制 `manual/<crate_name>.jsonl`。
+- 如果 shell 中还保留着用于 HTML 文档的 `RUSTDOCTOR_TRANSLATIONS`，执行 `project init/sync` 或 `run` 的 JSON 提取前请先清除，避免旧 map 污染提取出的原文。
+
+### 2. 自动翻译与状态查看
+
+```bash
+cargo run -p doctor_cli -- project translate \
+  --project out/my-project \
+  --backend hy2-mt \
+  --endpoint http://127.0.0.1:8080/v1/chat/completions \
+  [--crate <name[@version]|crate_key>]... \
+  [--force] [--limit N]
+
+cargo run -p doctor_cli -- project status --project out/my-project [--json] [--all-crates]
+```
+
+`project translate` 默认跳过已有有效 manual 的条目，以及当前 `(item_id, source_hash)` 已有 `status=ok` 自动译文的条目；`--force` 重新生成自动译文，但仍绝不修改 manual 文件。同一次运行中相同原文只调用一次模型；失败记录会以 `status=error` 保存，下次默认重试。
+
+### 3. 人工审阅与修订
+
+```bash
+# 列出 active / stale / obsolete / conflict / pending / error 条目（默认 --state all 并输出摘要）
+cargo run -p doctor_cli -- project review list \
+  --project out/my-project \
+  [--crate <name[@version]|crate_key>] \
+  [--state active|stale|obsolete|conflict|pending|error|all] \
+  [--json]
+
+# 写入或更新当前 unit 的人工译文；支持 --translation-file、--stdin 或 --accept-auto
+cargo run -p doctor_cli -- project review set \
+  --project out/my-project \
+  --crate <name[@version]|crate_key> \
+  --item <path-or-item_id> \
+  [--kind <kind>] \
+  --translation "人工修订译文" \
+  [--note "审阅备注"]
+
+# 删除当前 source_hash 的记录，或通过 --source-hash 删除指定历史版本
+cargo run -p doctor_cli -- project review clear \
+  --project out/my-project \
+  --crate <name[@version]|crate_key> \
+  --item <path-or-item_id> \
+  [--kind <kind>] \
+  [--source-hash sha256:...]
+```
+
+- `--item` 可以是 `item_id`，也可以是当前 units 中的 `path`。同一 path 对应多个 unit（例如 `function` 与 `method`）时必须加 `--kind`，否则报错并列出候选。
+- `--translation-file` 按 UTF-8 读取文件，只去掉末尾单个换行，保留其余内容；`--stdin` 同样读取标准输入并去掉末尾单个换行。空白译文会被拒绝，输入来源必须且只能指定一个。
+- `--accept-auto` 要求当前条目存在匹配 `(item_id, source_hash)` 且 `status=ok` 的自动译文，把它复制进 manual 记录以表示人工认可；自动记录为 `error` 或缺失时会报错。
+- `review set/clear` 以 `(item_id, source_hash)` 为键原子写入共享的 `manual/<crate_name>.jsonl`，不同 crate 版本和 feature variant 共享同一份人工文件；`--crate` 只决定用哪个版本/variant 的当前 unit 定位记录。
+- `list` 中 `pending/error` 按条目有效状态判断（manual 优先，其次 `status=ok` 的 auto）；`active/stale/obsolete/conflict` 按当前 active crate 的 units 视角分类 manual 记录。`stale` 表示 item 仍在但原文 hash 已变化，`obsolete` 表示 item 已不存在，旧记录都会保留但不会进入 map。
+- manual 文件出现同 key 不同译文的冲突（`conflict`）或非法 `source_hash` 时，错误信息会给出文件、行号和修复建议。存在冲突时 `review set/clear` 会拒绝覆盖；请先按下述方式修复：删除重复行/非法记录，或把重复行改成相同译文（也可用 `review clear --source-hash` 删除历史记录后再写入新译文）。
+
+### 4. 合成 map 并用 patched rustdoc 生成中文文档
+
+```bash
+cargo run -p doctor_cli -- project map \
+  --project out/my-project \
+  [--out out/my-project/translations.map.json] \
+  [--strict]
+```
+
+- 省略 `--out` 时写入 `<project>/translations.map.json`。
+- 只合并 active crate 中当前有效的人工/自动译文；manual 优先于 auto。
+- `--strict` 在存在未解决的 auto 冲突、manual 冲突、`stale` manual 或没有有效译文的 active unit 时退出码为 1，打印错误数量、明细和修复建议，并且不覆盖已有目标 map 文件。
+- map 的 key 是原文，因此相同原文共享同一译文；auto 冲突默认按 root 优先及 `(crate_key, item_id)` 确定性选择并打印警告。
+
+把项目生成的 map 交给 patched rustdoc：
+
+```bash
+# bash
+export RUSTDOCTOR_TRANSLATIONS="$PWD/out/my-project/translations.map.json"
+export CARGO_BUILD_RUSTDOC="/path/to/patched/rustdoc"
+cargo doc --no-deps
+```
+
+```powershell
+# PowerShell
+$env:RUSTDOCTOR_TRANSLATIONS = (Resolve-Path 'out/my-project/translations.map.json').Path
+$env:CARGO_BUILD_RUSTDOC = 'D:\path\to\patched\rustdoc.exe'
+cargo doc --no-deps
+```
+
+也可以把 `RUSTDOCTOR_TRANSLATIONS` 指向 map 后直接调用 patched rustdoc 的 CLI。生成完成后执行结构检查：
+
+```bash
+cargo run -p doctor_cli -- check-html --html target/doc
+```
+
+当前版本不提供额外的 `project render` 或 `project export` 命令；文档渲染直接由 patched rustdoc 读取 map 完成。
+
 ## CLI 命令
 
 所有命令都通过 `cargo run -p doctor_cli -- <command>` 调用。
@@ -266,6 +377,27 @@ cargo run -p doctor_cli -- check-html --html out/ryu/html
 ```bash
 cargo run -p doctor_cli -- check-html --html out/ryu/html
 ```
+
+### project
+
+依赖 crate 翻译项目命令组，完整流程见[依赖 crate 翻译项目](#依赖-crate-翻译项目)：
+
+```text
+rustdoctor project <init|sync|translate|status|review|map> [options]
+
+project init ... --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>
+project sync ... --project <project-dir> [--force]
+project translate ... --project <project-dir> --backend mock|openai|hy2-mt
+project status ... --project <project-dir> [--json] [--all-crates]
+project review list ... --project <project-dir> [--crate <spec>] [--state <state>] [--json]
+project review set ... --project <project-dir> --crate <spec> --item <path-or-item_id>
+  (--translation <text> | --translation-file <file> | --stdin | --accept-auto) [--note <text>]
+project review clear ... --project <project-dir> --crate <spec> --item <path-or-item_id>
+  [--source-hash <hash>]
+project map ... --project <project-dir> [--out <map.json>] [--strict]
+```
+
+`project map` 默认输出 `<project>/translations.map.json`，可将其赋给 `RUSTDOCTOR_TRANSLATIONS` 供 patched rustdoc 使用。`project review` 是 `manual/<crate_name>.jsonl` 的推荐写入入口，支持人工校对、接受自动译文和清理历史记录。
 
 ### eval
 

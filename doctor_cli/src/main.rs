@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -11,8 +12,14 @@ use std::time::Duration;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, Parser, Subcommand};
 use doctor_core::map::TranslationRecord;
-use doctor_core::project::{DepMode, DepsConfig, absolute_path, path_to_stored, project_status};
+use doctor_core::project::{
+    DepMode, DepsConfig, absolute_path, path_to_stored, preview_text, project_status,
+};
 use doctor_core::project_map::{ProjectMapOptions, map_project};
+use doctor_core::project_review::{
+    ReviewClearOptions, ReviewEntry, ReviewListOptions, ReviewSetOptions, ReviewState,
+    ReviewTranslationInput, review_clear, review_list, review_set,
+};
 use doctor_core::project_sync::{SyncReport, TargetOverrides};
 use doctor_core::project_translate::{
     ProjectTranslateOptions, TranslateProgress, translate_project_with,
@@ -41,7 +48,7 @@ Interrupt:
   Press Ctrl+C again to exit immediately.";
 
 const PROJECT_USAGE: &str = "\
-rustdoctor project <init|sync|translate|status|map> [options]
+rustdoctor project <init|sync|translate|status|map|review> [options]
 
 project init --manifest-path <Cargo.toml> --package <package-spec> --out <project-dir>
   [--deps none|auto|all|list] [--no-deps | --all-deps] [--dep <name[@version]>]...
@@ -60,7 +67,29 @@ project translate --project <project-dir> --backend mock|openai|hy2-mt
 
 project status --project <project-dir> [--json] [--all-crates]
 
-project map --project <project-dir> [--out <map.json>] [--strict]";
+project map --project <project-dir> [--out <map.json>] [--strict]
+
+project review list --project <project-dir> [--crate <spec>]
+  [--state active|stale|obsolete|conflict|pending|error|all] [--json]
+project review set --project <project-dir> --crate <spec> --item <path-or-item_id>
+  [--kind <kind>] (--translation <text> | --translation-file <file> | --stdin | --accept-auto)
+  [--note <text>]
+project review clear --project <project-dir> --crate <spec> --item <path-or-item_id>
+  [--kind <kind>] [--source-hash <hash>]";
+
+const REVIEW_USAGE: &str = "\
+rustdoctor project review <list|set|clear> [options]
+
+project review list --project <project-dir> [--crate <spec>]
+  [--state active|stale|obsolete|conflict|pending|error|all] [--json]
+
+project review set --project <project-dir> --crate <spec> --item <path-or-item_id>
+  [--kind <kind>]
+  (--translation <text> | --translation-file <file> | --stdin | --accept-auto)
+  [--note <text>]
+
+project review clear --project <project-dir> --crate <spec> --item <path-or-item_id>
+  [--kind <kind>] [--source-hash <hash>]";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -274,6 +303,8 @@ enum ProjectCommands {
     Status(ProjectStatusArgs),
     /// Build the project translation map
     Map(ProjectMapArgs),
+    /// Review manual overrides and shared manual records
+    Review(ProjectReviewArgs),
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -406,6 +437,93 @@ struct ProjectMapArgs {
     /// Fail on unresolved conflicts or stale manual records
     #[arg(long)]
     strict: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = REVIEW_USAGE, after_long_help = REVIEW_USAGE)]
+struct ProjectReviewArgs {
+    #[command(subcommand)]
+    command: Option<ProjectReviewCommands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectReviewCommands {
+    /// List review states derived from units, auto records, and shared manual records
+    List(ProjectReviewListArgs),
+    /// Add or update a shared manual translation
+    Set(ProjectReviewSetArgs),
+    /// Remove a shared manual translation
+    Clear(ProjectReviewClearArgs),
+}
+
+#[derive(Debug, Args)]
+struct ProjectReviewListArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Active crate selector (name[@version] or crate_key)
+    #[arg(long = "crate", value_name = "spec")]
+    crate_spec: Option<String>,
+    /// Filter entries by state
+    #[arg(
+        long,
+        default_value = "all",
+        value_name = "active|stale|obsolete|conflict|pending|error|all"
+    )]
+    state: String,
+    /// Output a machine-readable JSON report
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProjectReviewSetArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Active crate selector (name[@version] or crate_key)
+    #[arg(long = "crate", value_name = "spec")]
+    crate_spec: Option<String>,
+    /// Current unit path or item_id
+    #[arg(long, value_name = "path-or-item_id")]
+    item: Option<String>,
+    /// Disambiguate a path matching multiple item kinds
+    #[arg(long, value_name = "kind")]
+    kind: Option<String>,
+    /// Manual translation text
+    #[arg(long, value_name = "text")]
+    translation: Option<String>,
+    /// Read the manual translation from a UTF-8 file (strips one trailing newline)
+    #[arg(long = "translation-file", value_name = "file")]
+    translation_file: Option<String>,
+    /// Read the manual translation from standard input (strips one trailing newline)
+    #[arg(long)]
+    stdin: bool,
+    /// Copy the matching status=ok auto translation into the shared manual file
+    #[arg(long = "accept-auto")]
+    accept_auto: bool,
+    /// Optional note stored with the manual record
+    #[arg(long, value_name = "text")]
+    note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ProjectReviewClearArgs {
+    /// Existing project directory
+    #[arg(long, value_name = "project-dir")]
+    project: Option<String>,
+    /// Active crate selector (name[@version] or crate_key)
+    #[arg(long = "crate", value_name = "spec")]
+    crate_spec: Option<String>,
+    /// Current unit path or item_id
+    #[arg(long, value_name = "path-or-item_id")]
+    item: Option<String>,
+    /// Disambiguate a path matching multiple item kinds
+    #[arg(long, value_name = "kind")]
+    kind: Option<String>,
+    /// Historical source_hash to remove (defaults to the unit's current source_hash)
+    #[arg(long = "source-hash", value_name = "sha256:...")]
+    source_hash: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -956,19 +1074,16 @@ fn cmd_project(args: ProjectCli) -> Result<bool, String> {
             cmd_project_map(args)?;
             Ok(false)
         }
+        ProjectCommands::Review(args) => {
+            cmd_project_review(args)?;
+            Ok(false)
+        }
         ProjectCommands::External(args) => {
             let name = args
                 .first()
                 .map(|value| value.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if name == "review" {
-                Err(
-                    "project review is not implemented yet (stage 3 supports init, sync, translate, status, and map)"
-                        .to_string(),
-                )
-            } else {
-                Err(format!("unknown project subcommand: {name}"))
-            }
+            Err(format!("unknown project subcommand: {name}"))
         }
     }
 }
@@ -1388,6 +1503,214 @@ fn print_project_usage() {
     println!("{PROJECT_USAGE}");
 }
 
+fn print_review_usage() {
+    println!("{REVIEW_USAGE}");
+}
+
+fn strip_single_trailing_newline(text: &str) -> String {
+    if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped.to_string()
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn opt_preview(value: Option<&str>, max_chars: usize) -> String {
+    value
+        .map(|text| preview_text(text, max_chars))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn print_review_entry(entry: &ReviewEntry) {
+    let mut header = format!(
+        "  [{}] {} {} [{}] item_id={} source_hash={}",
+        entry.state.as_str(),
+        entry.crate_key,
+        entry.path,
+        entry.kind,
+        entry.item_id,
+        entry.source_hash
+    );
+    if let Some(manual_file) = &entry.manual_file {
+        header.push_str(&format!(" file={manual_file}"));
+    }
+    println!("{header}");
+    match entry.state {
+        ReviewState::Pending => {
+            println!(
+                "    source={} (run `project translate`, or set a manual translation with `project review set`)",
+                preview_text(&entry.source, 120)
+            );
+        }
+        ReviewState::Error => {
+            println!(
+                "    source={} error={} backend={}",
+                preview_text(&entry.source, 120),
+                opt_preview(entry.error.as_deref(), 120),
+                entry.backend.as_deref().unwrap_or("-")
+            );
+        }
+        ReviewState::Conflict => {
+            println!(
+                "    line {} conflicts with line {}: accepted={} conflicting={} note={}",
+                entry.line.unwrap_or(0),
+                entry.accepted_line.unwrap_or(0),
+                opt_preview(entry.accepted_translation.as_deref(), 80),
+                opt_preview(entry.translation.as_deref(), 80),
+                opt_preview(entry.note.as_deref(), 80)
+            );
+            println!(
+                "    fix: remove the duplicate line or make both translations identical, then rerun `project map`"
+            );
+        }
+        _ => {
+            println!(
+                "    source={} translation={} note={}",
+                preview_text(&entry.source, 100),
+                opt_preview(entry.translation.as_deref(), 100),
+                opt_preview(entry.note.as_deref(), 100)
+            );
+        }
+    }
+}
+
+fn cmd_project_review(args: ProjectReviewArgs) -> Result<(), String> {
+    let Some(command) = args.command else {
+        print_review_usage();
+        return Ok(());
+    };
+    match command {
+        ProjectReviewCommands::List(args) => cmd_project_review_list(args),
+        ProjectReviewCommands::Set(args) => cmd_project_review_set(args),
+        ProjectReviewCommands::Clear(args) => cmd_project_review_clear(args),
+    }
+}
+
+fn cmd_project_review_list(args: ProjectReviewListArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let state = ReviewState::parse(&args.state)?;
+    let report = review_list(
+        &project_abs,
+        &ReviewListOptions {
+            crate_spec: args.crate_spec,
+            state,
+        },
+    )?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|error| format!("failed to serialize project review report: {error}"))?;
+        println!("{json}");
+        return Ok(());
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!(
+        "project review (state={}): {} matching entries of {} total (active={}, stale={}, obsolete={}, conflict={}, pending={}, error={}) in {} crate(s)",
+        report.state.as_str(),
+        report.matched_entries,
+        report.counts.total,
+        report.counts.active,
+        report.counts.stale,
+        report.counts.obsolete,
+        report.counts.conflict,
+        report.counts.pending,
+        report.counts.error,
+        report.crates.len()
+    );
+    for entry in &report.entries {
+        print_review_entry(entry);
+    }
+    Ok(())
+}
+
+fn cmd_project_review_set(args: ProjectReviewSetArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let crate_spec = require_arg(args.crate_spec, "crate")?;
+    let item = require_arg(args.item, "item")?;
+    let source_count = usize::from(args.translation.is_some())
+        + usize::from(args.translation_file.is_some())
+        + usize::from(args.stdin)
+        + usize::from(args.accept_auto);
+    if source_count == 0 {
+        return Err(
+            "missing translation source: use one of --translation, --translation-file, --stdin, or --accept-auto"
+                .to_string(),
+        );
+    }
+    if source_count > 1 {
+        return Err(
+            "use only one of --translation, --translation-file, --stdin, or --accept-auto"
+                .to_string(),
+        );
+    }
+    let input = if args.accept_auto {
+        ReviewTranslationInput::AcceptAuto
+    } else if let Some(text) = args.translation {
+        ReviewTranslationInput::Translation(text)
+    } else if let Some(path) = args.translation_file {
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("failed to read --translation-file {path}: {error}"))?;
+        ReviewTranslationInput::Translation(strip_single_trailing_newline(&text))
+    } else {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| format!("failed to read --stdin: {error}"))?;
+        ReviewTranslationInput::Translation(strip_single_trailing_newline(&text))
+    };
+    let report = review_set(
+        &project_abs,
+        &ReviewSetOptions {
+            crate_spec,
+            item,
+            kind: args.kind,
+            input,
+            note: args.note,
+        },
+    )?;
+    println!(
+        "{} manual translation for {} [{}] in {} ({}) -> {}",
+        if report.updated { "updated" } else { "added" },
+        report.record.path,
+        report.record.kind,
+        report.crate_key,
+        report.record.source_hash,
+        report.manual_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_project_review_clear(args: ProjectReviewClearArgs) -> Result<(), String> {
+    let project = require_arg(args.project, "project")?;
+    let project_abs = absolute_path(Path::new(&project))?;
+    let crate_spec = require_arg(args.crate_spec, "crate")?;
+    let item = require_arg(args.item, "item")?;
+    let report = review_clear(
+        &project_abs,
+        &ReviewClearOptions {
+            crate_spec,
+            item,
+            kind: args.kind,
+            source_hash: args.source_hash,
+        },
+    )?;
+    println!(
+        "removed manual translation for {} [{}] item_id={} source_hash={} from {} ({} record(s) remain)",
+        report.removed.path,
+        report.removed.kind,
+        report.removed.item_id,
+        report.removed.source_hash,
+        report.manual_path.display(),
+        report.remaining
+    );
+    Ok(())
+}
+
 fn load_json(path: &str) -> Result<rustdoc_types::Crate, String> {
     let data = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     serde_json::from_slice(&data).map_err(|error| format!("{path}: {error}"))
@@ -1418,7 +1741,7 @@ Commands:\n\
   map        --translations <translations.jsonl> --out <map.json>\n\
   check-html --html <html-dir>                       Validate ids, fragments, and links\n\
   run        --rustdoc <rustdoc> --source <lib.rs> --crate-name <name> --out-dir <dir> [--backend mock|openai]\n\
-  project    init|sync|translate|status|map ... (see `rustdoctor project --help`)\n\
+  project    init|sync|translate|status|map|review ... (see `rustdoctor project --help`)\n\
   debug      --json <rustdoc.json> [--limit N]\n\n\
 Backends:\n\
   mock       prefix each prose line with 【译】\n\
@@ -1581,6 +1904,127 @@ mod tests {
         assert_eq!(args.project.as_deref(), Some("new"));
         assert_eq!(args.out.as_deref(), Some("map.json"));
         assert!(args.strict);
+    }
+
+    #[test]
+    fn clap_parses_project_review_subcommands_and_flags() {
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "review",
+            "list",
+            "--project",
+            "old",
+            "--project=new",
+            "--crate=demo@0.1.0",
+            "--state",
+            "stale",
+            "--json",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command:
+                Some(ProjectCommands::Review(ProjectReviewArgs {
+                    command: Some(ProjectReviewCommands::List(args)),
+                })),
+        })) = cli.command
+        else {
+            panic!("expected project review list");
+        };
+        assert_eq!(args.project.as_deref(), Some("new"));
+        assert_eq!(args.crate_spec.as_deref(), Some("demo@0.1.0"));
+        assert_eq!(args.state, "stale");
+        assert!(args.json);
+
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "review",
+            "set",
+            "--project",
+            "proj",
+            "--crate",
+            "demo",
+            "--item=demo::f",
+            "--kind",
+            "function",
+            "--translation-file",
+            "translation.txt",
+            "--note=reviewed",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command:
+                Some(ProjectCommands::Review(ProjectReviewArgs {
+                    command: Some(ProjectReviewCommands::Set(args)),
+                })),
+        })) = cli.command
+        else {
+            panic!("expected project review set");
+        };
+        assert_eq!(args.project.as_deref(), Some("proj"));
+        assert_eq!(args.crate_spec.as_deref(), Some("demo"));
+        assert_eq!(args.item.as_deref(), Some("demo::f"));
+        assert_eq!(args.kind.as_deref(), Some("function"));
+        assert_eq!(args.translation, None);
+        assert_eq!(args.translation_file.as_deref(), Some("translation.txt"));
+        assert!(!args.stdin);
+        assert!(!args.accept_auto);
+        assert_eq!(args.note.as_deref(), Some("reviewed"));
+
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "review",
+            "set",
+            "--project",
+            "proj",
+            "--crate",
+            "demo",
+            "--item",
+            "demo::f",
+            "--accept-auto",
+            "--stdin",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command:
+                Some(ProjectCommands::Review(ProjectReviewArgs {
+                    command: Some(ProjectReviewCommands::Set(args)),
+                })),
+        })) = cli.command
+        else {
+            panic!("expected project review set --accept-auto");
+        };
+        assert!(args.accept_auto);
+        assert!(args.stdin);
+        assert_eq!(args.translation, None);
+
+        let cli = parse(&[
+            "rustdoctor",
+            "project",
+            "review",
+            "clear",
+            "--project",
+            "proj",
+            "--crate",
+            "demo",
+            "--item",
+            "u1",
+            "--kind=function",
+            "--source-hash=sha256:abc",
+        ]);
+        let Some(Commands::Project(ProjectCli {
+            command:
+                Some(ProjectCommands::Review(ProjectReviewArgs {
+                    command: Some(ProjectReviewCommands::Clear(args)),
+                })),
+        })) = cli.command
+        else {
+            panic!("expected project review clear");
+        };
+        assert_eq!(args.project.as_deref(), Some("proj"));
+        assert_eq!(args.crate_spec.as_deref(), Some("demo"));
+        assert_eq!(args.item.as_deref(), Some("u1"));
+        assert_eq!(args.kind.as_deref(), Some("function"));
+        assert_eq!(args.source_hash.as_deref(), Some("sha256:abc"));
     }
 
     #[test]

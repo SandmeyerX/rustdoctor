@@ -168,15 +168,30 @@ fn project_help_and_cli_argument_errors_are_clear() {
         "{text}"
     );
     assert!(text.contains("--strict"), "{text}");
-    assert!(!text.contains("review"), "{text}");
+    assert!(text.contains("project review"), "{text}");
+    assert!(text.contains("review"), "{text}");
 
     let output = run_cli(&["project", "help"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("project translate"));
 
-    let output = run_cli(&["project", "review", "--project", &project_arg]);
+    let output = run_cli(&["project", "review"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("rustdoctor project review <list|set|clear>"),
+        "{text}"
+    );
+    assert!(text.contains("project review set"), "{text}");
+    assert!(text.contains("--accept-auto"), "{text}");
+
+    let output = run_cli(&["project", "review", "list"]);
     assert!(!output.status.success());
-    assert!(stderr(&output).contains("project review is not implemented"));
+    assert!(
+        stderr(&output).contains("missing --project"),
+        "{}",
+        stderr(&output)
+    );
 
     let output = run_cli(&["project", "translate", "--project", &project_arg]);
     assert!(!output.status.success());

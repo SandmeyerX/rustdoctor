@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use crate::project::{
     self, AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig,
     MANIFEST_FORMAT_VERSION, Manifest, ProjectUnit, SelectedBy, TargetConfig, absolute_path,
-    auto_path, compute_status_counts, crates_dir, default_crate_dir, manifest_path, manual_path,
-    path_to_stored, read_auto, read_manifest, read_project_units, relative_path,
-    resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
+    auto_path, compute_status_counts, crates_dir, default_crate_dir, format_manual_conflict,
+    manifest_path, manual_path, path_to_stored, read_auto, read_manifest, read_project_units,
+    relative_path, resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
     validate_target_config, write_auto, write_manifest, write_project_units,
 };
 use crate::project_deps::{
@@ -751,8 +751,24 @@ fn run_sync(
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
+                let first = scan
+                    .conflict_details
+                    .first()
+                    .map(|conflict| format_manual_conflict(&manual_file, conflict))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{} has {} conflicting duplicate record(s)",
+                            manual_file.display(),
+                            scan.conflicts
+                        )
+                    });
+                let more = if scan.conflicts > 1 {
+                    format!("; ... and {} more conflict(s)", scan.conflicts - 1)
+                } else {
+                    String::new()
+                };
                 warnings.push(format!(
-                    "crate {crate_name}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map",
+                    "crate {crate_name}: shared manual file {} has {} conflicting duplicate record(s); resolve them before running project map: {first}{more}",
                     manual_file.display(),
                     scan.conflicts
                 ));
