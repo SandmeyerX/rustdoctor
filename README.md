@@ -91,7 +91,10 @@ cargo run -p doctor_cli -- map --translations out/ryu-tr.jsonl --out out/ryu-map
 
 #### 使用预编译产物
 
-从 release 下载 [预编译的 rustdoc](https://github.com/SandmeyerX/rust/release)
+从 [rust 仓库的 Releases](https://github.com/SandmeyerX/rust/releases) 下载对应的预编译包：
+
+- Windows：`rustdoc-x86_64-pc-windows-msvc-<date>.zip`
+- Linux：`rustdoc-x86_64-unknown-linux-gnu-<date>.tar.xz`（带版本化顶层目录，`bin/rustdoc` 通过 `$ORIGIN/../lib` 查找同级动态库）
 
 ```bash
 $env:CARGO_BUILD_RUSTDOC='path/to/rustdoc'
@@ -100,7 +103,11 @@ $env:RUSTDOCTOR_TRANSLATIONS='out/ryu-map.json'
 cargo doc --open
 ```
 
+预编译包是自包含的最小运行时（含 `rustdoc`、`rustc`、`rustc_driver`、`rust-std` sysroot；Linux 包另含 LLVM 共享库和 `rust-lld`/`gcc-ld`），不包含 `cargo`。如果 `cargo doc`/`cargo rustdoc` 使用的工具链与包内 `rustc` 版本不一致，需要同时把 `RUSTDOC` 和 `RUSTC` 指向包内 `bin/`，否则可能因元数据版本不一致报 E0514，详见下文 Linux 小节。
+
 #### 从源码自行构建
+
+从我们维护的 fork 构建（从零编译大概需要 18 G 左右的空间）：
 
 ```bash
 git clone https://github.com/SandmeyerX/rust.git
@@ -110,6 +117,114 @@ uv run x.py build rustdoc
 ```
 
 构建产物在 `build/<host>/stage2/bin/rustdoc`。
+
+##### Linux / WSL
+
+以下流程在 WSL2 Ubuntu 24.04（`x86_64-unknown-linux-gnu`）上验证。源码、构建缓存和打包目录应放在 Linux 原生文件系统中（例如 `~/rustdoc-build`），不要放在 `/mnt/c`、`/mnt/d` 下；WSL 的 `/tmp` 可能在重启后清空，持久文件放在 `$HOME`。
+
+1. 安装依赖：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential python3 curl xz-utils git
+```
+
+2. 获取源码并生成配置：
+
+```bash
+git clone https://github.com/SandmeyerX/rust.git ~/rustdoc-build/rust
+cd ~/rustdoc-build/rust
+python3 x.py setup tools
+```
+
+编辑 `bootstrap.toml`（`setup tools` 会写入 `profile = "tools"`），补充并行度和关闭增量编译：
+
+```toml
+profile = "tools"
+
+[build]
+jobs = 6
+
+[rust]
+incremental = false
+```
+
+`profile = "tools"` 只要求 stage2 的 rustdoc，不会构建完整的 stage2 工具链。
+
+3. 构建：
+
+```bash
+python3 x.py build rustdoc
+```
+
+产物位于：
+
+```text
+build/x86_64-unknown-linux-gnu/stage2/
+  bin/rustdoc
+  bin/rustc
+  lib/librustc_driver-*.so
+  lib/rustlib/x86_64-unknown-linux-gnu/{lib,bin}/...
+```
+
+首次构建会下载 `src/stage0` 固定的 beta 组件和 crates.io 依赖。如果 `build/cache/` 里已有与当前 fork commit 匹配的 rust-lang CI 产物，bootstrap 会复用 `ci-rustc` 和 `ci-llvm`，只编译 rustdoc 本体。本次（2026-12-28，`b8794ab3b96cbe1cd0698ecec35b7ffcedc9e995`）预置以下缓存后，在 6 并发下增量构建耗时约 2 分 05 秒：
+
+```text
+build/cache/
+  2026-11-10/
+    rustc-beta-x86_64-unknown-linux-gnu.tar.xz
+    rust-std-beta-x86_64-unknown-linux-gnu.tar.xz
+    cargo-beta-x86_64-unknown-linux-gnu.tar.xz
+  b8794ab3b96cbe1cd0698ecec35b7ffcedc9e995-false/
+    rustc-nightly-x86_64-unknown-linux-gnu.tar.xz
+    rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz
+    rustc-dev-nightly-x86_64-unknown-linux-gnu.tar.xz
+  llvm-x86_64-unknown-linux-gnu-5c56312f346d7cc8209d9fc0fd660c72e6fc6950-false/
+    rust-dev-nightly-x86_64-unknown-linux-gnu.tar.xz
+```
+
+没有预置缓存也能构建，但需要从源码编译更多组件，耗时和磁盘占用都会明显增加。
+
+4. 配合 Cargo 使用：
+
+构建出的 `rustdoc`/`rustc` 版本为 `1.102.0-nightly (b8794ab3b 2026-11-27)`，而本仓库固定使用 `nightly-2026-11-20`。`cargo rustdoc`/`cargo doc` 混用两套编译器元数据会报 E0514，因此需要同时把 `RUSTDOC` 与 `RUSTC` 指向 stage2 的 `bin/`（使用 `-Z` 不稳定选项时还要设置 `RUSTC_BOOTSTRAP=1`）：
+
+```bash
+export RUSTDOC="$HOME/rustdoc-build/rust/build/x86_64-unknown-linux-gnu/stage2/bin/rustdoc"
+export RUSTC="$HOME/rustdoc-build/rust/build/x86_64-unknown-linux-gnu/stage2/bin/rustc"
+export RUSTDOCTOR_TRANSLATIONS="$PWD/translations.map.json"
+cargo +nightly-2026-11-20 rustdoc --lib
+```
+
+`archive site build` 会自动把与 `--rustdoc` 同目录的 `rustc` 设为 `RUSTC`。
+
+5. 最小自包含发布包：
+
+Linux 预编译产物是 `rustdoc-x86_64-unknown-linux-gnu-<date>.tar.xz`，包内包含版本化顶层目录，以及运行 rustdoc 所需的最小文件（不包含 cargo）：
+
+```text
+rustdoc-x86_64-unknown-linux-gnu-20261228/
+  bin/rustdoc
+  bin/rustc
+  lib/librustc_driver-a0f7070336ff7044.so
+  lib/libLLVM*.so*
+  lib/rustlib/x86_64-unknown-linux-gnu/
+    lib/...    # rust-std
+    bin/...    # rust-lld、gcc-ld 等链接器工具
+```
+
+GitHub Actions 中按以下方式安装并传给 `archive site build`：
+
+```bash
+mkdir -p "$RUNNER_TEMP/patched-rustdoc"
+tar -xJf rustdoc-x86_64-unknown-linux-gnu-20261228.tar.xz \
+  -C "$RUNNER_TEMP/patched-rustdoc" --strip-components=1
+RUSTDOC_BIN="$(find "$RUNNER_TEMP/patched-rustdoc" -type f -name rustdoc -print -quit)"
+chmod +x "$RUSTDOC_BIN"
+export RUSTDOCTOR_PATCHED_RUSTDOC="$RUSTDOC_BIN"
+```
+
+如果直接使用 stage2 构建目录而不是发布包，确保同级 `lib/` 中有 `librustc_driver`、LLVM 共享库和 `rustlib` sysroot。
 
 用 `run` 一条命令跑完全翻译流程：
 
