@@ -148,6 +148,8 @@ pub struct CrateEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_root: Option<String>,
     pub target: TargetConfig,
     pub root_crate_key: String,
     pub crates: BTreeMap<String, CrateEntry>,
@@ -279,6 +281,49 @@ pub fn manifest_path(project_dir: &Path) -> PathBuf {
     project_dir.join("manifest.json")
 }
 
+/// Resolve the directory that holds the shared crate store and `manual/`.
+///
+/// Normal single-project manifests keep `store_root = None`, in which case the
+/// store lives directly in the project directory (`<project>/crates` and
+/// `<project>/manual`). Archive manifests set `store_root` to a path relative
+/// to the project directory (usually `../..`), and crate entry `dir` values are
+/// relative to that store root (`crates/<name>/<version>/<variant>`).
+pub fn effective_store_root(project_dir: &Path, manifest: &Manifest) -> Result<PathBuf, String> {
+    match manifest.store_root.as_deref() {
+        Some(stored) => {
+            if stored.trim().is_empty() {
+                return Err("manifest.store_root must not be empty".to_string());
+            }
+            let path = Path::new(stored);
+            if path.is_absolute() {
+                return Err(format!(
+                    "manifest.store_root must be relative to the project directory: {stored}"
+                ));
+            }
+            Ok(resolve_project_path(project_dir, stored))
+        }
+        None => Ok(project_dir.to_path_buf()),
+    }
+}
+
+fn store_root_path(project_dir: &Path, store_root: Option<&str>) -> Result<PathBuf, String> {
+    match store_root {
+        Some(stored) => {
+            if stored.trim().is_empty() {
+                return Err("store_root must not be empty".to_string());
+            }
+            let path = Path::new(stored);
+            if path.is_absolute() {
+                return Err(format!(
+                    "store_root must be relative to the project directory: {stored}"
+                ));
+            }
+            Ok(resolve_project_path(project_dir, stored))
+        }
+        None => Ok(project_dir.to_path_buf()),
+    }
+}
+
 pub fn crates_dir(project_dir: &Path) -> PathBuf {
     project_dir.join("crates")
 }
@@ -288,15 +333,93 @@ pub fn crate_dir(project_dir: &Path, entry: &CrateEntry) -> Result<PathBuf, Stri
     Ok(crates_dir(project_dir).join(&entry.dir))
 }
 
+/// Resolve a crate's storage directory for a manifest, honoring `store_root`.
+pub fn crate_dir_in(
+    project_dir: &Path,
+    manifest: &Manifest,
+    entry: &CrateEntry,
+) -> Result<PathBuf, String> {
+    validate_dir_name(&entry.dir)?;
+    let store_root = effective_store_root(project_dir, manifest)?;
+    Ok(crate_dir_in_store(
+        &store_root,
+        manifest.store_root.is_some(),
+        &entry.dir,
+    ))
+}
+
+pub fn crate_dir_for_store(
+    project_dir: &Path,
+    store_root: Option<&str>,
+    dir: &str,
+) -> Result<PathBuf, String> {
+    validate_dir_name(dir)?;
+    let store = store_root_path(project_dir, store_root)?;
+    Ok(crate_dir_in_store(&store, store_root.is_some(), dir))
+}
+
+fn crate_dir_in_store(store_root: &Path, shared_store_layout: bool, dir: &str) -> PathBuf {
+    if shared_store_layout {
+        store_root.join(dir)
+    } else {
+        store_root.join("crates").join(dir)
+    }
+}
+
 pub fn units_path(project_dir: &Path, entry: &CrateEntry) -> Result<PathBuf, String> {
     Ok(crate_dir(project_dir, entry)?.join("units.jsonl"))
+}
+
+pub fn units_path_in(
+    project_dir: &Path,
+    manifest: &Manifest,
+    entry: &CrateEntry,
+) -> Result<PathBuf, String> {
+    Ok(crate_dir_in(project_dir, manifest, entry)?.join("units.jsonl"))
 }
 
 pub fn auto_path(project_dir: &Path, entry: &CrateEntry) -> Result<PathBuf, String> {
     Ok(crate_dir(project_dir, entry)?.join("auto.jsonl"))
 }
 
+pub fn auto_path_in(
+    project_dir: &Path,
+    manifest: &Manifest,
+    entry: &CrateEntry,
+) -> Result<PathBuf, String> {
+    Ok(crate_dir_in(project_dir, manifest, entry)?.join("auto.jsonl"))
+}
+
 pub fn manual_path(project_dir: &Path, crate_name: &str) -> Result<PathBuf, String> {
+    validate_manual_crate_name(crate_name)?;
+    Ok(project_dir
+        .join("manual")
+        .join(format!("{crate_name}.jsonl")))
+}
+
+pub fn manual_path_in(
+    project_dir: &Path,
+    manifest: &Manifest,
+    crate_name: &str,
+) -> Result<PathBuf, String> {
+    validate_manual_crate_name(crate_name)?;
+    Ok(effective_store_root(project_dir, manifest)?
+        .join("manual")
+        .join(format!("{crate_name}.jsonl")))
+}
+
+pub fn manual_path_for_store(
+    project_dir: &Path,
+    store_root: Option<&str>,
+    crate_name: &str,
+) -> Result<PathBuf, String> {
+    validate_manual_crate_name(crate_name)?;
+    Ok(store_root_path(project_dir, store_root)?
+        .join("manual")
+        .join(format!("{crate_name}.jsonl")))
+}
+
+fn validate_manual_crate_name(crate_name: &str) -> Result<(), String> {
     if crate_name.is_empty()
         || crate_name == "."
         || crate_name == ".."
@@ -307,9 +430,7 @@ pub fn manual_path(project_dir: &Path, crate_name: &str) -> Result<PathBuf, Stri
             "invalid crate name for manual path: {crate_name:?}"
         ));
     }
-    Ok(project_dir
-        .join("manual")
-        .join(format!("{crate_name}.jsonl")))
+    Ok(())
 }
 
 pub fn default_crate_dir(crate_key: &str) -> String {
@@ -327,6 +448,20 @@ pub fn default_crate_dir(crate_key: &str) -> String {
     out
 }
 
+/// Default shared-store directory for an archive crate entry.
+///
+/// The path is relative to the archive store root and follows
+/// `crates/<crate_name>/<version>/<variant_hash>`.
+pub fn default_archive_crate_dir(
+    crate_name: &str,
+    version: &str,
+    resolved_features: &[String],
+    target_triple: &str,
+) -> String {
+    let variant = variant_hash(resolved_features, target_triple);
+    format!("crates/{crate_name}/{version}/{variant}")
+}
+
 pub fn validate_dir_name(dir: &str) -> Result<(), String> {
     if dir.is_empty() {
         return Err("crate dir must not be empty".to_string());
@@ -336,12 +471,37 @@ pub fn validate_dir_name(dir: &str) -> Result<(), String> {
         return Err(format!("crate dir must be relative: {dir}"));
     }
     let mut components = path.components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(format!(
-            "crate dir must be a single relative path component: {dir}"
-        )),
+    let mut count = 0usize;
+    for component in &mut components {
+        match component {
+            Component::Normal(_) => count += 1,
+            _ => {
+                return Err(format!(
+                    "crate dir must be a relative path without '.', '..' or root components: {dir}"
+                ));
+            }
+        }
     }
+    if count == 0 {
+        return Err(format!("crate dir must not be empty: {dir}"));
+    }
+    Ok(())
+}
+
+/// Stable short hash identifying a crate document variant by its sorted
+/// resolved feature set and target triple.
+pub fn variant_hash(resolved_features: &[String], target_triple: &str) -> String {
+    let mut features = resolved_features.to_vec();
+    features.sort();
+    features.dedup();
+    let mut input = String::from("rustdoctor-variant-v1\0");
+    input.push_str(target_triple);
+    input.push('\0');
+    for feature in &features {
+        input.push_str(feature);
+        input.push('\0');
+    }
+    crate::hash::sha256_hex(input.as_bytes())[..12].to_string()
 }
 
 pub fn is_sysroot_crate(name: &str) -> bool {
@@ -514,6 +674,16 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         ));
     }
     validate_target_config(&manifest.target)?;
+    if let Some(store_root) = &manifest.store_root {
+        if store_root.trim().is_empty() {
+            return Err("manifest.store_root must not be empty".to_string());
+        }
+        if Path::new(store_root).is_absolute() {
+            return Err(format!(
+                "manifest.store_root must be relative to the project directory: {store_root}"
+            ));
+        }
+    }
     if manifest.root_crate_key.is_empty() {
         return Err("manifest.root_crate_key must not be empty".to_string());
     }
@@ -1072,18 +1242,18 @@ pub fn project_status(project_dir: &Path, include_inactive: bool) -> Result<Proj
         if !include_inactive && !entry.active {
             continue;
         }
-        let units_file = units_path(&project_dir, entry)?;
+        let units_file = units_path_in(&project_dir, &manifest, entry)?;
         let units_exists = units_file.is_file();
         let units = if units_exists {
             read_project_units(&units_file).map_err(|error| format!("crate {key}: {error}"))?
         } else {
             Vec::new()
         };
-        let auto_file = auto_path(&project_dir, entry)?;
+        let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
         let auto = read_auto(&auto_file).map_err(|error| format!("crate {key}: {error}"))?;
 
         if !manual_cache.contains_key(&entry.crate_name) {
-            let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+            let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
@@ -1383,6 +1553,7 @@ mod tests {
         let dep = entry("dep@0.2.0", "dep@0.2.0", CrateRole::Dep);
         Manifest {
             format_version: MANIFEST_FORMAT_VERSION,
+            store_root: None,
             target: TargetConfig {
                 manifest_path: "../Cargo.toml".to_string(),
                 package: "demo".to_string(),

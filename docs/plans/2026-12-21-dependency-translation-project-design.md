@@ -1,7 +1,7 @@
 # 依赖文档翻译项目设计
 
 日期：2026-12-21
-状态：阶段 0–4 已实现（`project init/sync/status/translate/map/review`、auto 重导出发现、增量 diff、跨版本复用、状态统计、多 crate 翻译与单 map 合成、人工审阅/共享 manual/冲突详情与 `--strict` 收尾）；阶段 5 待实现（归档仓库、catalog、站点构建与 GitHub Actions 方案）
+状态：阶段 0–5 已实现（阶段 0–4：`project init/sync/status/translate/map/review`、auto 重导出发现、增量 diff、跨版本复用、状态统计、多 crate 翻译与单 map 合成、人工审阅/共享 manual/冲突详情与 `--strict` 收尾；阶段 5：归档仓库、catalog、多 root 共享 store、crates.io 源码获取与 lock 固定、`archive` CLI、站点构建、`check-html --base-path` 与 GitHub Actions 模板）
 
 ## 1. 目标与边界
 
@@ -560,7 +560,7 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
   - `project/translate.rs`：多 crate 翻译队列、source 缓存、manual 优先级、journal/恢复。
   - `project/map.rs`：有效译文解析、source 冲突检测、单 map 输出。
   - `project/review.rs`：人工审阅 list/set/clear、共享 manual 人工记录管理与状态分类。
-- `archive.rs` / `site.rs`（阶段 5）：catalog、多 root 共享 store、crates.io 源码获取/feature variant、站点目录生成与 `check-html` 编排（见第 15 节）。
+- `archive.rs` + `archive/{catalog,source,site}.rs`（阶段 5）：catalog 与 root feature 策略、多 root 共享 store、crates.io 源码获取/feature variant/vendor workspace/`Cargo.lock`、`archive` API、站点目录生成与 `check-html` 编排（见第 15 节）。
 - `extract.rs`：保留现有 `extract(krate) -> Vec<Unit>` 给旧流程；新增 project 提取函数或扩展函数，复用现有路径/签名/文档遍历逻辑，生成 `item_id/source_hash`。
 - `hash.rs`：保留 `stable_id`；新增 `source_hash`（SHA-256，可在 `doctor_core` 引入纯 Rust `sha2` 依赖）。
 - `translate.rs` / `md.rs` / `bench.rs` / `rustcode.rs`：上下文构建、Markdown 保护、结构校验继续复用，不改语义。
@@ -639,6 +639,17 @@ patched rustdoc 仍读取 `source -> translation` 的 JSON map；不增加环境
 - 实现 `archive map`（按 root 生成 map）和 `archive site build`：文档输出组织、版本目录、landing page、`check-html` 全站检查。
 - 提交 GitHub Actions 模板：PR 校验、定时同步翻译、Pages 构建部署；验证自动提交不触发递归 workflow、并发锁和密钥隔离。
 - 完成标志：新归档仓库能从空仓库开始，被 Actions 定时更新若干 crate 并发布到 GitHub Pages；人工 PR 修改 manual 后只触发校验与重新发布，不触发模型调用。详细规格见第 15 节。
+
+实现记录：新增 `doctor_core/src/archive.rs` + `archive/{catalog,source,site}.rs`（Rust 2018 模块包布局）。
+
+- `archive::catalog`：`Catalog`/`CatalogRoot`（`format_version = 1`，`name`/`features`/`all_features`/`no_default_features`/`deps`/`deps_explicit`/`version_policy`/`publish`）读写与校验、`parse_crate_spec`、feature 归一化、`[package.metadata.docs.rs]` 解析与 `RootFeaturePolicy` 解析（catalog 显式配置优先，否则使用 docs.rs 元数据默认值，并记录 `feature_source`/`resolved_features`/`rustdoc_args`）。
+- `archive::source`：`SourceConfig::from_env`（`RUSTDOCTOR_OFFLINE`、`RUSTDOCTOR_CRATE_CACHE`、`RUSTDOCTOR_CRATES_IO_API_URL`、`RUSTDOCTOR_CRATE_DOWNLOAD_URL`、`CARGO_HOME`）、crates.io 版本解析与 `.crate` 下载/校验/解包缓存、传递依赖 closure、`target/vendor/<package>-<version>/` vendor 与 `.cargo-checksum.json` 维护、wrapper workspace 合成与 `Cargo.lock` 读取/生成。
+- `archive` API：`add_root_with_config`（失败不写 catalog/不遗留项目目录）、`update_archive_with_config`（latest/固定版本策略、dry-run、固定版本显式切换、sync 失败保留旧 manifest/lock/catalog）、`sync_archive_with_config`（备份/恢复旧 manifest/lock）、`translate_archive_with`（按共享目录去重、跨 root 单次翻译、manual 保护、limit 与中断）、`archive_status`、`map_archive_root`、`review` 对接与 `project_dir_for_root`。`project` 层扩展可选 `store_root`、共享 store 路径解析、`default_archive_crate_dir`/`variant_hash`、store-aware sync/translate/map/review 与 store-aware CLI 行为。
+- `archive::site`：`build_site_with_config` 生成 `index.html`（crate 搜索/版本列表）、`crates.json`、`docs/<crate>/<version>/` 完整 rustdoc、版本/ crate `latest` 重定向与 `.nojekyll`；支持默认仅发布 `publish = true` root、显式 `--root` 预览、`--versions latest|all|<列表>`（含 inactive 历史版本临时 manifest/map 重建）、按 crate/version/variant/fingerprint/map 的 HTML 缓存、`--base-path`、staging 上全站 `check_site`，失败保留旧站点并原子替换。
+- `doctor_core::html`：`check_site(root, base_path)` 支持 GitHub Pages 项目 base path、根路径/相对链接、fragment 与 `meta refresh` 重定向检查；`doctor_cli check-html` 新增 `--base-path`。
+- CLI：`archive` 子命令 `add`/`update`/`sync`/`translate`/`status`/`review list|set|clear`/`map`/`site build` 全部接入（各子命令支持全局 `--archive <dir>`），复用 `project` 的翻译后端、审阅、进度条与 Ctrl+C 中断（退出码 130）机制，`--limit`/`--strict`/`--json`/`--dry-run` 等选项与人读/JSON 输出齐全。
+- GitHub Actions 模板：`templates/archive/.github/workflows/{validate,sync-translate,deploy-pages}.yml` 与 `templates/archive/.gitignore`；`validate` 为只读、无 secrets、缓存只恢复不写入；`sync-translate` 使用 `concurrency: group: rustdoctor-sync, cancel-in-progress: false`，拆分 generate/translate/commit/build-site/deploy（唯一翻译密钥在 translate，commit 最小 `contents: write`、allowlist 提交、`git pull --rebase`、禁止 force push、不写 `manual/`，同一 workflow 内继续构建部署以规避 `GITHUB_TOKEN` push 不触发新 workflow）；`deploy-pages` 由默认分支 push/`workflow_dispatch`/`workflow_call` 触发，按数据指纹缓存，使用 `configure-pages@v5`/`upload-pages-artifact@v4`/`deploy-pages@v4` 及 `environment: github-pages` + `pages: write` + `id-token: write`。
+- 测试：新增 `doctor_core/tests/archive_stage5.rs`（6 项：add/catalog/共享 store/特征策略、失败回滚、update 历史与 pinned 策略/失败保留旧数据/force sync、共享目录翻译去重与增量重翻/manual 保护/map、limit/中断/选择器错误、site 构建/缓存/历史版本/失败保留旧站点/publish=false 预览）、`doctor_cli/tests/archive_stage5.rs`（2 项：CLI add/status/translate/review/map/update/sync 全流程，patched rustdoc 下的 site build/`check-html --base-path`/历史版本/缓存/预览/失败保护）、`doctor_cli/tests/archive_workflows.rs`（5 项模板安全约束）、catalog/source 单测与 `html` base-path/redirect 单测、CLI clap 契约测试。README 补充归档仓库结构、catalog、CLI 工作流、站点与 Actions 模板使用说明及测试说明。`cargo fmt --all -- --check` 通过；`cargo test --workspace --no-fail-fast` 全部 173 项测试通过（含既有 145 项基线回归与阶段 5 新增单元/契约/集成测试，0 failed）。
 
 ## 13. 测试与验收
 

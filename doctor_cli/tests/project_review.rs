@@ -133,6 +133,7 @@ fn write_project(
     }
     let manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
+        store_root: None,
         target: TargetConfig {
             manifest_path: "../Cargo.toml".to_string(),
             package: "demo".to_string(),

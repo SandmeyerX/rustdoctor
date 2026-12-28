@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::project::{
-    AutoRecord, AutoStatus, ManualRecord, absolute_path, auto_path, format_manual_conflict,
-    manual_path, read_auto, read_manifest, read_project_units, scan_manual, select_active_crates,
-    units_path, write_json_atomic,
+    AutoRecord, AutoStatus, ManualRecord, absolute_path, auto_path_in, format_manual_conflict,
+    manual_path_in, read_auto, read_manifest, read_project_units, scan_manual,
+    select_active_crates, units_path_in, write_json_atomic,
 };
 
 const WARNINGS_LIMIT: usize = 200;
@@ -104,7 +104,7 @@ pub fn map_project(
         let entry = manifest.crates.get(key).ok_or_else(|| {
             format!("internal error: active crate {key} is missing from manifest")
         })?;
-        let units_file = units_path(&project_dir, entry)?;
+        let units_file = units_path_in(&project_dir, &manifest, entry)?;
         if !units_file.is_file() {
             return Err(format!(
                 "crate {key}: missing {}; run `project sync` first",
@@ -113,7 +113,7 @@ pub fn map_project(
         }
         let units = read_project_units(&units_file)
             .map_err(|error| format!("crate {key}: failed to read units: {error}"))?;
-        let auto_file = auto_path(&project_dir, entry)?;
+        let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
         let auto = read_auto(&auto_file)
             .map_err(|error| format!("crate {key}: failed to read auto.jsonl: {error}"))?;
         let auto_map: HashMap<(&str, &str), &AutoRecord> = auto
@@ -127,7 +127,7 @@ pub fn map_project(
             .collect();
 
         if !manual_cache.contains_key(&entry.crate_name) {
-            let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+            let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {

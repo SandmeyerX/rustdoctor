@@ -1,0 +1,12 @@
+# Build caches, vendored crate sources, raw rustdoc JSON, and generated workspace files.
+/target/
+/out/
+
+# Generated Pages site: built in CI, never committed.
+/site/
+
+# Derived per-root translation maps.
+/projects/*/translations.map.json
+
+# In-progress translation journals.
+**/.translate-journal.jsonl

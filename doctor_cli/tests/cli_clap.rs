@@ -347,3 +347,190 @@ fn clap_project_argument_validation_and_repeated_target_options() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clap_archive_help_dispatch_and_argument_validation() {
+    let output = run_cli(&["--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("archive"), "{text}");
+
+    let output = run_cli(&["archive"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("rustdoctor archive <add|update|sync|translate|status|review|map|site>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("archive site build --out <site-dir>"),
+        "{text}"
+    );
+    assert!(text.contains("--archive <dir>"), "{text}");
+
+    for args in [
+        &["archive", "--help"][..],
+        &["archive", "-h"][..],
+        &["archive", "help"][..],
+    ] {
+        let output = run_cli(args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains("add"), "{text}");
+        assert!(text.contains("update"), "{text}");
+        assert!(text.contains("sync"), "{text}");
+        assert!(text.contains("translate"), "{text}");
+        assert!(text.contains("status"), "{text}");
+        assert!(text.contains("review"), "{text}");
+        assert!(text.contains("map"), "{text}");
+        assert!(text.contains("site"), "{text}");
+        assert!(text.contains("--archive <dir>"), "{text}");
+    }
+
+    let output = run_cli(&["archive", "review"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("rustdoctor archive review <list|set|clear>"),
+        "{text}"
+    );
+    assert!(text.contains("--root <root>"), "{text}");
+
+    let output = run_cli(&["archive", "review", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("list"), "{text}");
+    assert!(text.contains("set"), "{text}");
+    assert!(text.contains("clear"), "{text}");
+    assert!(text.contains("archive review list"), "{text}");
+
+    let output = run_cli(&["archive", "site"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("rustdoctor archive site build --out <site-dir>"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = run_cli(&["archive", "site", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("archive site build --out <site-dir>"));
+
+    let output = run_cli(&["archive", "site", "build", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("--out <site-dir>"), "{text}");
+    assert!(text.contains("--root <root>"), "{text}");
+    assert!(text.contains("--versions <latest|all|...>"), "{text}");
+    assert!(text.contains("--base-path <path>"), "{text}");
+    assert!(text.contains("--rustdoc <path>"), "{text}");
+
+    let output = run_cli(&["archive", "translate", "--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("--root <root>"), "{text}");
+    assert!(
+        text.contains("--crate <name[@version]|crate_key>"),
+        "{text}"
+    );
+    assert!(text.contains("--limit <N>"), "{text}");
+
+    assert_failure_contains(
+        &run_cli(&["archive", "wat"]),
+        "unknown archive subcommand: wat",
+    );
+    assert_failure_contains(&run_cli(&["archive", "add"]), "missing crate argument");
+    assert_failure_contains(
+        &run_cli(&["archive", "add", "demo", "--publish", "--no-publish"]),
+        "use only one of --publish or --no-publish",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "add", "demo", "--dep", "serde"]),
+        "--dep requires --deps list",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "add", "demo", "--deps", "list"]),
+        "--deps list requires at least one --dep <name[@version]>",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "add", "demo", "--deps", "auto", "--dep", "serde"]),
+        "--dep can only be used with --deps list (mode is auto)",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "add", "demo@not-a-version"]),
+        "invalid version",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "map", "--out", "map.json"]),
+        "missing --root",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "map", "--root", "demo"]),
+        "missing --out",
+    );
+    assert_failure_contains(&run_cli(&["archive", "site", "build"]), "missing --out");
+    assert_failure_contains(
+        &run_cli(&[
+            "archive",
+            "translate",
+            "--backend",
+            "mock",
+            "--limit",
+            "nope",
+        ]),
+        "invalid --limit",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "update", "--dry-run=true"]),
+        "--dry-run does not take a value",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "site", "build", "--out", "site", "extra"]),
+        "unexpected argument: extra",
+    );
+    assert_failure_contains(
+        &run_cli(&["archive", "status", "--archive"]),
+        "missing value for --archive",
+    );
+}
+
+#[test]
+fn clap_check_html_supports_pages_base_path() {
+    let dir = temp_dir("check-html-base");
+    fs::write(
+        dir.join("index.html"),
+        r#"<a href="docs/demo/index.html#intro">rel</a>
+<a href="/repo/docs/demo/index.html#intro">abs</a>"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("docs/demo")).unwrap();
+    fs::write(
+        dir.join("docs/demo/index.html"),
+        r#"<h2 id="intro">Intro</h2><a href="../../index.html">up</a>"#,
+    )
+    .unwrap();
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let output = run_cli(&["check-html", "--html", &dir_arg, "--base-path", "/repo/"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("2 files"), "{}", stdout(&output));
+
+    fs::write(
+        dir.join("index.html"),
+        r#"<a href="/other/docs/demo/index.html">wrong</a>"#,
+    )
+    .unwrap();
+    let output = run_cli(&["check-html", "--html", &dir_arg, "--base-path", "/repo/"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("missing_base_path"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("1 issue(s)"),
+        "{}",
+        stdout(&output)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

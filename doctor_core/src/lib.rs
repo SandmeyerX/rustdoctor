@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod bench;
 pub mod builtin_docs;
 pub mod extract;

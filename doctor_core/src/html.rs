@@ -16,11 +16,22 @@ pub struct HtmlIssue {
     pub message: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HtmlReport {
     pub files: usize,
     pub links: usize,
+    pub redirects: usize,
     pub issues: Vec<HtmlIssue>,
+}
+
+/// Options for validating a generated documentation site.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HtmlCheckOptions {
+    /// Optional GitHub Pages project base path such as `/rustdocs-zh/`.
+    ///
+    /// When set, root-absolute links must start with this prefix; the prefix
+    /// is stripped before resolving the target under the site root.
+    pub base_path: Option<String>,
 }
 
 impl HtmlReport {
@@ -30,6 +41,24 @@ impl HtmlReport {
 }
 
 pub fn check_dir(root: &Path) -> Result<HtmlReport, String> {
+    check_dir_with_options(root, &HtmlCheckOptions::default())
+}
+
+/// Validate the whole site rooted at `root` using an optional Pages base path.
+pub fn check_site(root: &Path, base_path: Option<&str>) -> Result<HtmlReport, String> {
+    check_dir_with_options(
+        root,
+        &HtmlCheckOptions {
+            base_path: base_path.map(str::to_string),
+        },
+    )
+}
+
+pub fn check_dir_with_options(
+    root: &Path,
+    options: &HtmlCheckOptions,
+) -> Result<HtmlReport, String> {
+    let base_path = normalize_base_path(options.base_path.as_deref());
     let mut files = Vec::new();
     collect_html_files(root, &mut files)?;
     files.sort();
@@ -60,6 +89,7 @@ pub fn check_dir(root: &Path) -> Result<HtmlReport, String> {
     }
 
     let mut links = 0usize;
+    let mut redirects = 0usize;
     for file in &files {
         let canonical =
             fs::canonicalize(file).map_err(|error| format!("{}: {error}", file.display()))?;
@@ -69,95 +99,42 @@ pub fn check_dir(root: &Path) -> Result<HtmlReport, String> {
         let current_ids = pages.get(&canonical);
 
         for raw_href in scan.links {
-            let href = raw_href.trim();
-            if href.is_empty()
-                || href == "#"
-                || is_external_href(href)
-                || href.contains("${")
-                || href.contains("{{")
-            {
-                continue;
-            }
-            let (before_fragment, fragment) = match href.split_once('#') {
-                Some((before, fragment)) => (before, Some(fragment)),
-                None => (href, None),
-            };
-            let path_part = before_fragment
-                .split_once('?')
-                .map_or(before_fragment, |(path, _)| path);
-            links += 1;
-
-            let (target_path, display_target) = if path_part.is_empty() {
-                (canonical.clone(), file.clone())
-            } else {
-                let decoded = percent_decode(path_part);
-                let mut candidate = if let Some(relative) = decoded.strip_prefix('/') {
-                    root.join(relative)
-                } else {
-                    canonical
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(&decoded)
-                };
-                if decoded.ends_with('/') || candidate.is_dir() {
-                    candidate = candidate.join("index.html");
+            match check_link(
+                root,
+                file,
+                &canonical,
+                current_ids,
+                &pages,
+                base_path.as_deref(),
+                &raw_href,
+                false,
+            ) {
+                LinkOutcome::Skipped => {}
+                LinkOutcome::Ok => links += 1,
+                LinkOutcome::Issue(issue) => {
+                    links += 1;
+                    issues.push(issue);
                 }
-                match fs::canonicalize(&candidate) {
-                    Ok(path) => {
-                        let display = candidate;
-                        (path, display)
-                    }
-                    Err(_) => {
-                        if !is_optional_rustdoc_root_index(root, file, &decoded) {
-                            issues.push(HtmlIssue {
-                                file: file.clone(),
-                                check: "missing_link",
-                                message: format!("missing link target {href:?}"),
-                            });
-                        }
-                        continue;
-                    }
+            }
+        }
+        for raw_redirect in scan.redirects {
+            match check_link(
+                root,
+                file,
+                &canonical,
+                current_ids,
+                &pages,
+                base_path.as_deref(),
+                &raw_redirect,
+                true,
+            ) {
+                LinkOutcome::Skipped => {}
+                LinkOutcome::Ok => redirects += 1,
+                LinkOutcome::Issue(issue) => {
+                    redirects += 1;
+                    issues.push(issue);
                 }
-            };
-
-            let Some(fragment) = fragment else {
-                continue;
-            };
-            if fragment.is_empty() {
-                continue;
             }
-            let decoded_fragment = percent_decode(fragment);
-            let target_ids = if target_path == canonical {
-                current_ids
-            } else {
-                pages.get(&target_path)
-            };
-            let Some(target_ids) = target_ids else {
-                issues.push(HtmlIssue {
-                    file: file.clone(),
-                    check: "missing_fragment",
-                    message: format!(
-                        "missing fragment #{decoded_fragment} in {} (href {href:?})",
-                        display_target.display()
-                    ),
-                });
-                continue;
-            };
-            if has_fragment(target_ids, fragment, &decoded_fragment) {
-                continue;
-            }
-            if is_source_line_range(&decoded_fragment, target_ids) {
-                continue;
-            }
-            let fragment = decoded_fragment;
-            issues.push(HtmlIssue {
-                file: file.clone(),
-                check: "missing_fragment",
-                message: format!(
-                    "missing fragment #{fragment} in {} (href {href:?})",
-                    display_target.display()
-                ),
-            });
         }
     }
 
@@ -171,7 +148,152 @@ pub fn check_dir(root: &Path) -> Result<HtmlReport, String> {
     Ok(HtmlReport {
         files: files.len(),
         links,
+        redirects,
         issues,
+    })
+}
+
+enum LinkOutcome {
+    Skipped,
+    Ok,
+    Issue(HtmlIssue),
+}
+
+fn normalize_base_path(base_path: Option<&str>) -> Option<String> {
+    let trimmed = base_path?.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    if !trimmed.starts_with('/') {
+        out.push('/');
+    }
+    out.push_str(trimmed.trim_end_matches('/'));
+    out.push('/');
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_link(
+    root: &Path,
+    file: &Path,
+    canonical: &Path,
+    current_ids: Option<&HashSet<String>>,
+    pages: &HashMap<PathBuf, HashSet<String>>,
+    base_path: Option<&str>,
+    raw_href: &str,
+    is_redirect: bool,
+) -> LinkOutcome {
+    let href = raw_href.trim();
+    if href.is_empty()
+        || href == "#"
+        || is_external_href(href)
+        || href.contains("${")
+        || href.contains("{{")
+    {
+        return LinkOutcome::Skipped;
+    }
+    let (before_fragment, fragment) = match href.split_once('#') {
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (href, None),
+    };
+    let path_part = before_fragment
+        .split_once('?')
+        .map_or(before_fragment, |(path, _)| path);
+
+    let (target_path, display_target) = if path_part.is_empty() {
+        (canonical.to_path_buf(), file.to_path_buf())
+    } else {
+        let decoded = percent_decode(path_part);
+        let mut candidate = if let Some(base) = base_path
+            && decoded.starts_with('/')
+        {
+            let stripped = if let Some(rest) = decoded.strip_prefix(base) {
+                rest
+            } else if decoded == base.trim_end_matches('/') {
+                ""
+            } else {
+                return LinkOutcome::Issue(HtmlIssue {
+                    file: file.to_path_buf(),
+                    check: "missing_base_path",
+                    message: format!(
+                        "root-absolute link {href:?} does not start with base path {base:?}"
+                    ),
+                });
+            };
+            root.join(stripped)
+        } else if let Some(relative) = decoded.strip_prefix('/') {
+            root.join(relative)
+        } else {
+            canonical
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&decoded)
+        };
+        if decoded.ends_with('/')
+            || candidate.is_dir()
+            || (path_part.starts_with('/') && path_part.ends_with('/'))
+        {
+            candidate = candidate.join("index.html");
+        }
+        match fs::canonicalize(&candidate) {
+            Ok(path) => {
+                let display = candidate;
+                (path, display)
+            }
+            Err(_) => {
+                if !is_optional_rustdoc_root_index(root, file, &decoded) {
+                    let (check, prefix) = if is_redirect {
+                        ("missing_redirect", "missing redirect target")
+                    } else {
+                        ("missing_link", "missing link target")
+                    };
+                    return LinkOutcome::Issue(HtmlIssue {
+                        file: file.to_path_buf(),
+                        check,
+                        message: format!("{prefix} {href:?}"),
+                    });
+                }
+                return LinkOutcome::Ok;
+            }
+        }
+    };
+
+    let Some(fragment) = fragment else {
+        return LinkOutcome::Ok;
+    };
+    if fragment.is_empty() {
+        return LinkOutcome::Ok;
+    }
+    let decoded_fragment = percent_decode(fragment);
+    let target_ids = if target_path == canonical {
+        current_ids
+    } else {
+        pages.get(&target_path)
+    };
+    let Some(target_ids) = target_ids else {
+        return LinkOutcome::Issue(HtmlIssue {
+            file: file.to_path_buf(),
+            check: "missing_fragment",
+            message: format!(
+                "missing fragment #{decoded_fragment} in {} (href {href:?})",
+                display_target.display()
+            ),
+        });
+    };
+    if has_fragment(target_ids, fragment, &decoded_fragment) {
+        return LinkOutcome::Ok;
+    }
+    if is_source_line_range(&decoded_fragment, target_ids) {
+        return LinkOutcome::Ok;
+    }
+    LinkOutcome::Issue(HtmlIssue {
+        file: file.to_path_buf(),
+        check: "missing_fragment",
+        message: format!(
+            "missing fragment #{decoded_fragment} in {} (href {href:?})",
+            display_target.display()
+        ),
     })
 }
 
@@ -256,6 +378,7 @@ fn is_source_line_range(fragment: &str, ids: &HashSet<String>) -> bool {
 struct PageScan {
     ids: Vec<String>,
     links: Vec<String>,
+    redirects: Vec<String>,
 }
 
 fn scan_html(html: &str) -> PageScan {
@@ -306,6 +429,8 @@ fn scan_html(html: &str) -> PageScan {
         let tag_name = html[name_start..j].to_ascii_lowercase();
         let mut attr_id: Option<String> = None;
         let mut attr_href: Option<String> = None;
+        let mut attr_http_equiv: Option<String> = None;
+        let mut attr_content: Option<String> = None;
 
         while j < len {
             while j < len && bytes[j].is_ascii_whitespace() {
@@ -369,6 +494,10 @@ fn scan_html(html: &str) -> PageScan {
                     attr_id = Some(value);
                 } else if attr_name == "href" && attr_href.is_none() {
                     attr_href = Some(value);
+                } else if attr_name == "http-equiv" && attr_http_equiv.is_none() {
+                    attr_http_equiv = Some(value);
+                } else if attr_name == "content" && attr_content.is_none() {
+                    attr_content = Some(value);
                 }
             }
         }
@@ -394,9 +523,31 @@ fn scan_html(html: &str) -> PageScan {
         if let Some(href) = attr_href {
             scan.links.push(href);
         }
+        if tag_name == "meta"
+            && attr_http_equiv
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"))
+            && let Some(content) = attr_content
+            && let Some(url) = meta_refresh_url(&content)
+        {
+            scan.redirects.push(url);
+        }
         i = j;
     }
     scan
+}
+
+fn meta_refresh_url(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let position = lower.find("url")?;
+    let rest = trimmed[position + 3..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    let url = rest
+        .trim_matches(|ch| matches!(ch, '"' | '\''))
+        .trim()
+        .to_string();
+    if url.is_empty() { None } else { Some(url) }
 }
 
 fn find_closing_tag(html: &str, needle: &str, start: usize) -> Option<usize> {
@@ -626,6 +777,86 @@ mod tests {
                 .issues
                 .iter()
                 .any(|issue| issue.check == "missing_link")
+        );
+    }
+
+    #[test]
+    fn base_path_accepts_prefixed_root_links_and_rejects_unprefixed_ones() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            r##"<a href="docs/demo/index.html#intro">rel</a>
+<a href="/repo/docs/demo/index.html#intro">abs</a>
+<a href="/repo/">root</a>"##,
+        );
+        write(
+            dir.path(),
+            "docs/demo/index.html",
+            r##"<h2 id="intro">Intro</h2><a href="../../index.html">up</a>"##,
+        );
+        let report = check_site(dir.path(), Some("/repo/")).unwrap();
+        assert_eq!(report.files, 2);
+        assert!(report.passed(), "{:?}", report.issues);
+
+        let report = check_site(dir.path(), Some("/repo")).unwrap();
+        assert!(report.passed(), "{:?}", report.issues);
+
+        write(
+            dir.path(),
+            "index.html",
+            r##"<a href="/other/docs/demo/index.html">wrong</a>"##,
+        );
+        let report = check_site(dir.path(), Some("/repo/")).unwrap();
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].check, "missing_base_path");
+        assert!(report.issues[0].message.contains("/other/"));
+    }
+
+    #[test]
+    fn checks_meta_refresh_redirects_and_fragments() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "index.html",
+            r##"<a href="docs/demo/index.html">demo</a>"##,
+        );
+        write(
+            dir.path(),
+            "docs/demo/index.html",
+            r##"<meta http-equiv="refresh" content="0; url=1.0.0/index.html">"##,
+        );
+        write(
+            dir.path(),
+            "docs/demo/1.0.0/index.html",
+            r##"<meta http-equiv="refresh" content="0; url=demo/index.html#top">
+<a href="demo/fn.f.html#missing">bad fragment</a>"##,
+        );
+        write(
+            dir.path(),
+            "docs/demo/1.0.0/demo/index.html",
+            r##"<h2 id="top">Top</h2><a href="../index.html">back</a>"##,
+        );
+        let report = check_site(dir.path(), None).unwrap();
+        assert_eq!(report.files, 4);
+        assert_eq!(report.redirects, 2);
+        assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
+        assert_eq!(report.issues[0].check, "missing_link");
+        assert!(report.issues[0].message.contains("fn.f.html"));
+
+        write(
+            dir.path(),
+            "broken.html",
+            r##"<meta http-equiv="refresh" content="0; url=missing/index.html">"##,
+        );
+        let report = check_site(dir.path(), None).unwrap();
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.check == "missing_redirect"),
+            "{:?}",
+            report.issues
         );
     }
 }

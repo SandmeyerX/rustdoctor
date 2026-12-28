@@ -71,6 +71,8 @@ pub struct MetadataRequest {
     pub no_default_features: bool,
     pub target_triple: String,
     pub toolchain: Option<String>,
+    /// Extra `cargo --config KEY=VALUE` overrides (used by archive vendored workspaces).
+    pub cargo_config: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +118,8 @@ pub struct RustdocGenerateRequest<'a> {
     pub toolchain: Option<&'a str>,
     pub rustdoc: Option<&'a str>,
     pub feature_mode: FeatureMode<'a>,
+    /// Extra `cargo --config KEY=VALUE` overrides (used by archive vendored workspaces).
+    pub cargo_config: &'a [String],
 }
 
 #[derive(Debug, Clone)]
@@ -190,10 +194,11 @@ pub fn load_metadata(request: &MetadataRequest) -> Result<MetadataGraph, String>
     if let Some(toolchain) = &request.toolchain {
         command.arg(format!("+{toolchain}"));
     }
+    command.args(["metadata", "--format-version", "1"]);
+    for config in &request.cargo_config {
+        command.arg("--config").arg(config);
+    }
     command
-        .arg("metadata")
-        .arg("--format-version")
-        .arg("1")
         .arg("--manifest-path")
         .arg(&request.manifest_path)
         .arg("--filter-platform")
@@ -208,6 +213,9 @@ pub fn load_metadata(request: &MetadataRequest) -> Result<MetadataGraph, String>
         command.arg("--features").arg(request.features.join(","));
     }
     command.env_remove("RUSTDOCTOR_TRANSLATIONS");
+    if !request.cargo_config.is_empty() {
+        command.env("CARGO_NET_OFFLINE", "true");
+    }
     let output = command.output().map_err(|error| {
         format!(
             "failed to run cargo metadata for {}: {error}",
@@ -997,6 +1005,9 @@ fn run_cargo_rustdoc(
         .arg(request.target_triple)
         .arg("--target-dir")
         .arg(request.target_dir);
+    for config in request.cargo_config {
+        command.arg("--config").arg(config);
+    }
     match request.feature_mode {
         FeatureMode::Root {
             features,
@@ -1037,6 +1048,9 @@ fn run_cargo_rustdoc(
         .arg("--output-format")
         .arg("json");
     command.env_remove("RUSTDOCTOR_TRANSLATIONS");
+    if !request.cargo_config.is_empty() {
+        command.env("CARGO_NET_OFFLINE", "true");
+    }
     if let Some(rustdoc) = request.rustdoc {
         command.env("RUSTDOC", rustdoc);
     }
@@ -1273,6 +1287,7 @@ mod tests {
 
         Manifest {
             format_version: MANIFEST_FORMAT_VERSION,
+            store_root: None,
             target: TargetConfig {
                 manifest_path: "../Cargo.toml".to_string(),
                 package: "root".to_string(),

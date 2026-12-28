@@ -1,0 +1,128 @@
+# Rebuild and deploy GitHub Pages after archive data changes are merged.
+# Copy to .github/workflows/deploy-pages.yml in the archive repository.
+#
+# This workflow never reads model API keys, never calls a translation model,
+# and never modifies archive data. If site build or check-html fails, deploy
+# is skipped and the previous successful Pages deployment remains live.
+name: deploy-pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "catalog.toml"
+      - "projects/**"
+      - "crates/**/units.jsonl"
+      - "crates/**/auto.jsonl"
+      - "manual/**"
+      - "crates/**/Cargo.toml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustdoctor-pages
+  cancel-in-progress: false
+
+env:
+  RUSTDOCTOR_REPOSITORY: SandmeyerX/rustdoctor
+  # Pin both references to immutable tags or commit SHAs in the archive repo.
+  RUSTDOCTOR_REF: REPLACE_WITH_RUSTDOCTOR_RELEASE_TAG_OR_COMMIT_SHA
+  PATCHED_RUSTDOC_URL: REPLACE_WITH_PINNED_PATCHED_RUSTDOC_RELEASE_ARCHIVE_URL
+  RUST_TOOLCHAIN: nightly-2026-11-20
+
+jobs:
+  build-site:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          path: archive
+          persist-credentials: false
+
+      - name: Checkout pinned rustdoctor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RUSTDOCTOR_REPOSITORY }}
+          ref: ${{ env.RUSTDOCTOR_REF }}
+          path: rustdoctor
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build rustdoctor CLI
+        working-directory: rustdoctor
+        run: cargo build --release --locked -p doctor_cli
+
+      - name: Install pinned patched rustdoc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/patched-rustdoc"
+          curl -fsSL "$PATCHED_RUSTDOC_URL" -o "$RUNNER_TEMP/patched-rustdoc.tar.xz"
+          tar -xJf "$RUNNER_TEMP/patched-rustdoc.tar.xz" \
+            -C "$RUNNER_TEMP/patched-rustdoc" --strip-components=1
+          RUSTDOC_BIN="$(find "$RUNNER_TEMP/patched-rustdoc" -type f -name rustdoc -print -quit)"
+          test -n "$RUSTDOC_BIN"
+          chmod +x "$RUSTDOC_BIN"
+          echo "RUSTDOCTOR_PATCHED_RUSTDOC=$RUSTDOC_BIN" >> "$GITHUB_ENV"
+
+      - name: Restore crate source cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            archive/target/crate-cache
+            archive/target/vendor
+          key: archive-crates-${{ runner.os }}-${{ hashFiles('archive/projects/*/Cargo.lock') }}
+          restore-keys: |
+            archive-crates-${{ runner.os }}-
+
+      - name: Cache per-crate HTML by fingerprint
+        uses: actions/cache@v4
+        with:
+          path: archive/target/site-cache
+          key: archive-site-${{ runner.os }}-${{ hashFiles('archive/catalog.toml', 'archive/projects/*/manifest.json', 'archive/projects/*/Cargo.lock', 'archive/crates/**/units.jsonl', 'archive/crates/**/auto.jsonl', 'archive/manual/**/*.jsonl') }}-${{ env.RUSTDOCTOR_REF }}
+          restore-keys: |
+            archive-site-${{ runner.os }}-
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build site and run check-html
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive site build --archive . --out site \
+            --base-path "${{ steps.pages.outputs.base_path }}"
+          "$RUSTDOCTOR" check-html --html site \
+            --base-path "${{ steps.pages.outputs.base_path }}"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: archive/site
+
+  deploy:
+    needs: build-site
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

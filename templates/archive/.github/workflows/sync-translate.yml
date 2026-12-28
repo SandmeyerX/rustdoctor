@@ -1,0 +1,321 @@
+# Scheduled archive update, translation, commit, site build, and Pages deploy.
+# Copy to .github/workflows/sync-translate.yml in the archive repository.
+name: sync-translate
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Every data-changing workflow shares this lock and never cancels an in-flight run.
+concurrency:
+  group: rustdoctor-sync
+  cancel-in-progress: false
+
+env:
+  RUSTDOCTOR_REPOSITORY: SandmeyerX/rustdoctor
+  # Pin both references to immutable tags or commit SHAs in the archive repo.
+  RUSTDOCTOR_REF: REPLACE_WITH_RUSTDOCTOR_RELEASE_TAG_OR_COMMIT_SHA
+  PATCHED_RUSTDOC_URL: REPLACE_WITH_PINNED_PATCHED_RUSTDOC_RELEASE_ARCHIVE_URL
+  RUST_TOOLCHAIN: nightly-2026-11-20
+  TRANSLATION_BACKEND: openai
+  TRANSLATION_MODEL: REPLACE_WITH_PINNED_TRANSLATION_MODEL
+  TRANSLATION_LIMIT: "200"
+
+jobs:
+  # Acquires sources, resolves versions, and generates rustdoc units without
+  # any translation credentials.
+  generate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          path: archive
+          persist-credentials: false
+
+      - name: Checkout pinned rustdoctor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RUSTDOCTOR_REPOSITORY }}
+          ref: ${{ env.RUSTDOCTOR_REF }}
+          path: rustdoctor
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build rustdoctor CLI
+        working-directory: rustdoctor
+        run: cargo build --release --locked -p doctor_cli
+
+      - name: Restore crate source cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            archive/target/crate-cache
+            archive/target/vendor
+          key: archive-crates-${{ runner.os }}-${{ hashFiles('archive/projects/*/Cargo.lock') }}
+          restore-keys: |
+            archive-crates-${{ runner.os }}-
+
+      - name: Check for new versions and synchronize units
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive update --archive .
+          "$RUSTDOCTOR" archive sync --archive .
+          "$RUSTDOCTOR" archive status --archive . --json
+
+      - name: Upload generated archive data
+        run: |
+          set -euo pipefail
+          mkdir -p out-generated
+          cp archive/catalog.toml out-generated/
+          cp -R archive/crates archive/projects out-generated/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-generated
+          path: out-generated
+          if-no-files-found: error
+
+  # The only job allowed to read the model API key. It consumes only archive
+  # data artifacts and never runs Cargo on third-party archive crates.
+  translate:
+    needs: generate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          path: archive
+          persist-credentials: false
+
+      - name: Checkout pinned rustdoctor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RUSTDOCTOR_REPOSITORY }}
+          ref: ${{ env.RUSTDOCTOR_REF }}
+          path: rustdoctor
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build rustdoctor CLI
+        working-directory: rustdoctor
+        run: cargo build --release --locked -p doctor_cli
+
+      - name: Download generated archive data
+        uses: actions/download-artifact@v4
+        with:
+          name: archive-generated
+          path: archive
+
+      - name: Translate pending archive units
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive translate --archive . \
+            --backend "$TRANSLATION_BACKEND" \
+            --model "$TRANSLATION_MODEL" \
+            --limit "$TRANSLATION_LIMIT"
+
+      - name: Stage translated archive data
+        run: |
+          set -euo pipefail
+          mkdir -p out-translated
+          cp archive/catalog.toml out-translated/
+          cp -R archive/crates archive/projects out-translated/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-translated
+          path: out-translated
+          if-no-files-found: error
+
+  # Minimal contents: write permission. Commits only allowlisted data paths,
+  # rebases before committing, never edits manual/, and never force-pushes.
+  commit:
+    needs: [generate, translate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download generated archive data
+        uses: actions/download-artifact@v4
+        with:
+          name: archive-generated
+          path: .
+
+      - name: Download translated archive data
+        uses: actions/download-artifact@v4
+        with:
+          name: archive-translated
+          path: .
+
+      - name: Commit allowlisted archive data
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- catalog.toml \
+            ':(glob)projects/*/manifest.json' \
+            ':(glob)projects/*/Cargo.lock' \
+            ':(glob)crates/**/units.jsonl' \
+            ':(glob)crates/**/auto.jsonl'
+
+          if git diff --cached --quiet; then
+            echo "no archive data changes to commit"
+            exit 0
+          fi
+
+          if git diff --cached --name-only | grep -E '^manual/'; then
+            echo "refusing to commit changes under manual/" >&2
+            exit 1
+          fi
+
+          # Move pending data aside, rebase on the latest default branch, then
+          # restore it. A rebase or stash-pop conflict fails the job instead of
+          # overwriting concurrent human changes. Never force-push.
+          git stash push --include-untracked -m "rustdoctor-sync-${{ github.run_id }}"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git stash pop
+
+          git add -- catalog.toml \
+            ':(glob)projects/*/manifest.json' \
+            ':(glob)projects/*/Cargo.lock' \
+            ':(glob)crates/**/units.jsonl' \
+            ':(glob)crates/**/auto.jsonl'
+
+          changed="$(git diff --cached --name-only)"
+          test -n "$changed"
+          if printf '%s\n' "$changed" | grep -Ev '^(catalog\.toml|projects/[^/]+/(manifest\.json|Cargo\.lock)|crates/.+/(units|auto)\.jsonl)$'; then
+            echo "refusing to commit path outside archive data allowlist" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$changed" | grep -E '^manual/'; then
+            echo "refusing to commit changes under manual/" >&2
+            exit 1
+          fi
+
+          git commit -m "chore: sync and translate archive docs"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+  # Builds and validates the site without translation credentials. This job
+  # does not rely on a GITHUB_TOKEN push triggering another workflow.
+  build-site:
+    needs: commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: archive
+          persist-credentials: false
+
+      - name: Checkout pinned rustdoctor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RUSTDOCTOR_REPOSITORY }}
+          ref: ${{ env.RUSTDOCTOR_REF }}
+          path: rustdoctor
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build rustdoctor CLI
+        working-directory: rustdoctor
+        run: cargo build --release --locked -p doctor_cli
+
+      - name: Install pinned patched rustdoc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/patched-rustdoc"
+          curl -fsSL "$PATCHED_RUSTDOC_URL" -o "$RUNNER_TEMP/patched-rustdoc.tar.xz"
+          tar -xJf "$RUNNER_TEMP/patched-rustdoc.tar.xz" \
+            -C "$RUNNER_TEMP/patched-rustdoc" --strip-components=1
+          RUSTDOC_BIN="$(find "$RUNNER_TEMP/patched-rustdoc" -type f -name rustdoc -print -quit)"
+          test -n "$RUSTDOC_BIN"
+          chmod +x "$RUSTDOC_BIN"
+          echo "RUSTDOCTOR_PATCHED_RUSTDOC=$RUSTDOC_BIN" >> "$GITHUB_ENV"
+
+      - name: Restore crate source cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            archive/target/crate-cache
+            archive/target/vendor
+          key: archive-crates-${{ runner.os }}-${{ hashFiles('archive/projects/*/Cargo.lock') }}
+          restore-keys: |
+            archive-crates-${{ runner.os }}-
+
+      - name: Cache per-crate HTML by fingerprint
+        uses: actions/cache@v4
+        with:
+          path: archive/target/site-cache
+          key: archive-site-${{ runner.os }}-${{ hashFiles('archive/catalog.toml', 'archive/projects/*/manifest.json', 'archive/projects/*/Cargo.lock', 'archive/crates/**/units.jsonl', 'archive/crates/**/auto.jsonl', 'archive/manual/**/*.jsonl') }}-${{ env.RUSTDOCTOR_REF }}
+          restore-keys: |
+            archive-site-${{ runner.os }}-
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build site and run check-html
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive site build --archive . --out site \
+            --base-path "${{ steps.pages.outputs.base_path }}"
+          "$RUSTDOCTOR" check-html --html site \
+            --base-path "${{ steps.pages.outputs.base_path }}"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: archive/site
+
+  deploy:
+    needs: build-site
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

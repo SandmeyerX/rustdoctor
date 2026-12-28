@@ -1,0 +1,115 @@
+# Pull request validation for an archive repository.
+# Copy to .github/workflows/validate.yml in the archive repository.
+#
+# This workflow never reads model API keys, never calls a translation model,
+# never persists cache entries, and never modifies archive data.
+name: validate
+
+on:
+  pull_request:
+    paths:
+      - "catalog.toml"
+      - "manual/**"
+      - "projects/**"
+      - "crates/**/units.jsonl"
+      - "crates/**/auto.jsonl"
+      - "crates/**/Cargo.toml"
+
+# Least privilege: pull_request from forks only ever receives a read token.
+permissions:
+  contents: read
+
+env:
+  RUSTDOCTOR_REPOSITORY: SandmeyerX/rustdoctor
+  # Pin both references to immutable tags or commit SHAs in the archive repo.
+  RUSTDOCTOR_REF: REPLACE_WITH_RUSTDOCTOR_RELEASE_TAG_OR_COMMIT_SHA
+  PATCHED_RUSTDOC_URL: REPLACE_WITH_PINNED_PATCHED_RUSTDOC_RELEASE_ARCHIVE_URL
+  RUST_TOOLCHAIN: nightly-2026-11-20
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout archive repository
+        uses: actions/checkout@v4
+        with:
+          path: archive
+          persist-credentials: false
+
+      - name: Checkout pinned rustdoctor
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.RUSTDOCTOR_REPOSITORY }}
+          ref: ${{ env.RUSTDOCTOR_REF }}
+          path: rustdoctor
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Build rustdoctor CLI
+        working-directory: rustdoctor
+        run: cargo build --release --locked -p doctor_cli
+
+      - name: Install pinned patched rustdoc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/patched-rustdoc"
+          curl -fsSL "$PATCHED_RUSTDOC_URL" -o "$RUNNER_TEMP/patched-rustdoc.tar.xz"
+          tar -xJf "$RUNNER_TEMP/patched-rustdoc.tar.xz" \
+            -C "$RUNNER_TEMP/patched-rustdoc" --strip-components=1
+          RUSTDOC_BIN="$(find "$RUNNER_TEMP/patched-rustdoc" -type f -name rustdoc -print -quit)"
+          test -n "$RUSTDOC_BIN"
+          chmod +x "$RUSTDOC_BIN"
+          echo "RUSTDOCTOR_PATCHED_RUSTDOC=$RUSTDOC_BIN" >> "$GITHUB_ENV"
+
+      # Low-trust PR triggers must only restore caches, never save them.
+      - name: Restore crate source cache (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            archive/target/crate-cache
+            archive/target/vendor
+          key: archive-crates-${{ runner.os }}-${{ hashFiles('archive/projects/*/Cargo.lock') }}
+          restore-keys: |
+            archive-crates-${{ runner.os }}-
+
+      - name: Restore per-crate HTML cache (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: archive/target/site-cache
+          key: archive-site-${{ runner.os }}-${{ hashFiles('archive/catalog.toml', 'archive/projects/*/manifest.json', 'archive/projects/*/Cargo.lock', 'archive/crates/**/units.jsonl', 'archive/crates/**/auto.jsonl', 'archive/manual/**/*.jsonl') }}-${{ env.RUSTDOCTOR_REF }}
+          restore-keys: |
+            archive-site-${{ runner.os }}-
+
+      - name: Check archive status and strict maps
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive status --archive . --json | tee "$RUNNER_TEMP/archive-status.json"
+          mkdir -p "$RUNNER_TEMP/maps"
+          shopt -s nullglob
+          for manifest in projects/*/manifest.json; do
+            root="$(basename "$(dirname "$manifest")")"
+            "$RUSTDOCTOR" archive map --archive . --root "$root" \
+              --out "$RUNNER_TEMP/maps/$root.json" --strict
+            "$RUSTDOCTOR" archive review list --archive . --root "$root" --state stale
+            "$RUSTDOCTOR" archive review list --archive . --root "$root" --state obsolete
+          done
+
+      - name: Build full site and run check-html
+        working-directory: archive
+        env:
+          RUSTDOCTOR: ${{ github.workspace }}/rustdoctor/target/release/doctor_cli
+          PAGES_BASE_PATH: /${{ github.event.repository.name }}/
+        run: |
+          set -euo pipefail
+          "$RUSTDOCTOR" archive site build --archive . --out site \
+            --base-path "$PAGES_BASE_PATH"
+          "$RUSTDOCTOR" check-html --html site --base-path "$PAGES_BASE_PATH"

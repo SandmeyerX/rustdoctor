@@ -10,9 +10,10 @@ use crate::project::deps::{
 use crate::project::{
     self, AutoRecord, AutoStatus, CrateEntry, CrateRole, DepMode, DepsConfig,
     MANIFEST_FORMAT_VERSION, Manifest, ProjectUnit, SelectedBy, TargetConfig, absolute_path,
-    auto_path, compute_status_counts, crates_dir, default_crate_dir, format_manual_conflict,
-    manifest_path, manual_path, path_to_stored, read_auto, read_manifest, read_project_units,
-    relative_path, resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
+    auto_path_in, compute_status_counts, crate_dir_for_store, default_archive_crate_dir,
+    default_crate_dir, format_manual_conflict, manifest_path, manual_path_for_store,
+    path_to_stored, read_auto, read_manifest, read_project_units, relative_path,
+    resolve_project_path, scan_manual, validate_dir_name, validate_manifest,
     validate_target_config, write_auto, write_manifest, write_project_units,
 };
 
@@ -102,7 +103,7 @@ pub fn init_project(project_dir: &Path, overrides: &TargetOverrides) -> Result<S
         return Err("project init requires --package <package-spec>".to_string());
     }
     validate_target_config(&target)?;
-    run_sync(&project_dir, target, None, false)
+    run_sync(&project_dir, target, None, None, false, &[])
 }
 
 pub fn sync_project(
@@ -115,7 +116,87 @@ pub fn sync_project(
     let mut target = existing.target.clone();
     apply_overrides(&mut target, &project_dir, overrides)?;
     validate_target_config(&target)?;
-    run_sync(&project_dir, target, Some(&existing), force)
+    let store_root = existing.store_root.clone();
+    run_sync(
+        &project_dir,
+        target,
+        Some(&existing),
+        store_root,
+        force,
+        &[],
+    )
+}
+
+/// Archive variant of [`sync_archive_project`] that forwards extra cargo
+/// `--config` overrides so the generated workspace resolves vendored crates
+/// without touching the user's Cargo configuration.
+pub fn sync_archive_project_with_config(
+    project_dir: &Path,
+    target: TargetConfig,
+    store_root: String,
+    force: bool,
+    cargo_config: &[String],
+) -> Result<SyncReport, String> {
+    let project_dir = absolute_path(project_dir)?;
+    validate_target_config(&target)?;
+    let existing = if manifest_path(&project_dir).is_file() {
+        Some(read_manifest(&project_dir)?)
+    } else {
+        None
+    };
+    if let Some(existing) = &existing {
+        if let Some(current) = &existing.store_root {
+            if current != &store_root {
+                return Err(format!(
+                    "{} already uses store_root {current:?}, refusing to change it to {store_root:?}",
+                    manifest_path(&project_dir).display()
+                ));
+            }
+        }
+    }
+    run_sync(
+        &project_dir,
+        target,
+        existing.as_ref(),
+        Some(store_root),
+        force,
+        cargo_config,
+    )
+}
+
+/// Create or update a project manifest that uses the shared archive store
+/// rooted at `store_root` (a path relative to `project_dir`).
+pub fn sync_archive_project(
+    project_dir: &Path,
+    target: TargetConfig,
+    store_root: String,
+    force: bool,
+) -> Result<SyncReport, String> {
+    let project_dir = absolute_path(project_dir)?;
+    validate_target_config(&target)?;
+    let existing = if manifest_path(&project_dir).is_file() {
+        Some(read_manifest(&project_dir)?)
+    } else {
+        None
+    };
+    if let Some(existing) = &existing {
+        if let Some(current) = &existing.store_root {
+            if current != &store_root {
+                return Err(format!(
+                    "{} already uses store_root {current:?}, refusing to change it to {store_root:?}",
+                    manifest_path(&project_dir).display()
+                ));
+            }
+        }
+    }
+    run_sync(
+        &project_dir,
+        target,
+        existing.as_ref(),
+        Some(store_root),
+        force,
+        &[],
+    )
 }
 
 fn stored_path(project_dir: &Path, absolute: &Path) -> String {
@@ -233,10 +314,12 @@ struct AutoCrateData {
 
 struct SyncContext<'a> {
     project_dir: &'a Path,
+    store_root: Option<&'a str>,
     manifest_file: &'a Path,
     target_dir: &'a Path,
     target: &'a TargetConfig,
     graph: &'a MetadataGraph,
+    cargo_config: &'a [String],
     force: bool,
     resolved_triple: &'a str,
     toolchain: Option<&'a str>,
@@ -318,6 +401,7 @@ impl<'a> SyncContext<'a> {
             } else {
                 FeatureMode::Resolved(resolved_features)
             },
+            cargo_config: self.cargo_config,
         })
         .map_err(|error| {
             format!(
@@ -332,6 +416,10 @@ impl<'a> SyncContext<'a> {
         Ok((units, reexport))
     }
 
+    fn units_file_for(&self, dir: &str) -> Result<PathBuf, String> {
+        Ok(crate_dir_for_store(self.project_dir, self.store_root, dir)?.join("units.jsonl"))
+    }
+
     fn try_reuse_units(
         &self,
         key: &str,
@@ -343,11 +431,14 @@ impl<'a> SyncContext<'a> {
         if self.force {
             return None;
         }
-        let entry = existing_entry?;
-        if entry.doc_fingerprint != fingerprint {
+        if let Some(entry) = existing_entry {
+            if entry.doc_fingerprint != fingerprint {
+                return None;
+            }
+        } else if self.store_root.is_none() {
             return None;
         }
-        let path = crates_dir(self.project_dir).join(dir).join("units.jsonl");
+        let path = self.units_file_for(dir).ok()?;
         if !path.is_file() {
             return None;
         }
@@ -418,6 +509,43 @@ fn compute_unit_diff(
     (added, removed, changed, unchanged)
 }
 
+fn find_shared_store_entry(
+    project_dir: &Path,
+    store_root: Option<&str>,
+    dir: &str,
+    fingerprint: &str,
+) -> Option<CrateEntry> {
+    let store_root = store_root?;
+    let store = resolve_project_path(project_dir, store_root);
+    let projects = store.join("projects");
+    let read_dir = std::fs::read_dir(&projects).ok()?;
+    let current = absolute_path(project_dir).ok();
+    let mut candidates: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path())
+        .collect();
+    candidates.sort();
+    for project in candidates {
+        if let Ok(project_abs) = absolute_path(&project) {
+            if current.as_deref() == Some(project_abs.as_path()) {
+                continue;
+            }
+        }
+        let Ok(manifest) = read_manifest(&project) else {
+            continue;
+        };
+        if let Some((_, entry)) = manifest
+            .crates
+            .iter()
+            .find(|(_, entry)| entry.dir == dir && entry.doc_fingerprint == fingerprint)
+        {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
 fn filter_auto_records(
     project_dir: &Path,
     existing: Option<&Manifest>,
@@ -456,7 +584,7 @@ fn filter_auto_records(
             if other_key == crate_key || other_entry.crate_name != crate_name {
                 continue;
             }
-            let path = match auto_path(project_dir, other_entry) {
+            let path = match auto_path_in(project_dir, manifest, other_entry) {
                 Ok(path) => path,
                 Err(error) => {
                     warnings.push(format!(
@@ -500,7 +628,9 @@ fn run_sync(
     project_dir: &Path,
     target: TargetConfig,
     existing: Option<&Manifest>,
+    store_root: Option<String>,
     force: bool,
+    cargo_config: &[String],
 ) -> Result<SyncReport, String> {
     let manifest_file = absolute_path(&resolve_project_path(project_dir, &target.manifest_path))?;
     if !manifest_file.is_file() {
@@ -531,15 +661,19 @@ fn run_sync(
         no_default_features: target.no_default_features,
         target_triple: resolved_triple.clone(),
         toolchain: target.toolchain.clone(),
+        cargo_config: cargo_config.to_vec(),
     })?;
     let root_id = find_root_package(&graph, &target.package)?;
     let target_dir = absolute_path(&resolve_project_path(project_dir, &target.target_dir))?;
+    let store_root_ref = store_root.as_deref();
     let ctx = SyncContext {
         project_dir,
+        store_root: store_root_ref,
         manifest_file: &manifest_file,
         target_dir: &target_dir,
         target: &target,
         graph: &graph,
+        cargo_config,
         force,
         resolved_triple: &resolved_triple,
         toolchain,
@@ -565,13 +699,27 @@ fn run_sync(
                     .crates
                     .iter()
                     .find(|(_, entry)| entry.package_id == package.id)
-                    .map(|(key, entry)| (key.clone(), entry))
+                    .map(|(key, entry)| (key.clone(), entry.clone()))
             });
-            let data = if let Some((entry_key, entry)) = existing_by_package {
+            let candidate = if existing_by_package.is_some() {
+                existing_by_package
+            } else if store_root.is_some() {
+                let dir = default_archive_crate_dir(
+                    &crate_name,
+                    &package.version,
+                    &resolved_features,
+                    &resolved_triple,
+                );
+                find_shared_store_entry(project_dir, store_root.as_deref(), &dir, &fingerprint)
+                    .map(|entry| (provisional_key.clone(), entry))
+            } else {
+                None
+            };
+            let data = if let Some((entry_key, entry)) = candidate {
                 if let Some(units) = ctx.try_reuse_units(
                     &provisional_key,
                     &entry.dir,
-                    Some(entry),
+                    Some(&entry),
                     &fingerprint,
                     &mut warnings,
                 ) {
@@ -644,15 +792,40 @@ fn run_sync(
         })?;
         let crate_name = package.crate_name()?.to_string();
         let key = keys[&selected.package_id].clone();
-        let existing_entry = existing
-            .and_then(|manifest| manifest.crates.get(&key))
-            .filter(|entry| entry.package_id == package.id);
-        let dir = existing_entry
-            .map(|entry| entry.dir.clone())
-            .unwrap_or_else(|| default_crate_dir(&key));
-        validate_dir_name(&dir)?;
         let resolved_features = ctx.resolved_features_for(package)?.to_vec();
         let is_root = package.id == root_id;
+        let existing_from_manifest = existing
+            .and_then(|manifest| manifest.crates.get(&key))
+            .filter(|entry| entry.package_id == package.id)
+            .cloned();
+        let dir = match &existing_from_manifest {
+            Some(entry) => entry.dir.clone(),
+            None => {
+                if store_root.is_some() {
+                    default_archive_crate_dir(
+                        &crate_name,
+                        &package.version,
+                        &resolved_features,
+                        &resolved_triple,
+                    )
+                } else {
+                    default_crate_dir(&key)
+                }
+            }
+        };
+        validate_dir_name(&dir)?;
+        let computed_fingerprint = ctx.fingerprint_for(package, &resolved_features, &key)?;
+        let shared_entry = if existing_from_manifest.is_none() && store_root.is_some() {
+            find_shared_store_entry(
+                project_dir,
+                store_root.as_deref(),
+                &dir,
+                &computed_fingerprint,
+            )
+        } else {
+            None
+        };
+        let existing_entry = existing_from_manifest.as_ref().or(shared_entry.as_ref());
 
         let (units, reexport_crates, generated, fingerprint) = if target.deps.mode == DepMode::Auto
         {
@@ -672,15 +845,16 @@ fn run_sync(
                     (units, data.reexport_crates, true, fingerprint)
                 }
                 AutoUnitSource::Cached { entry_key } => {
+                    let units_file = ctx.units_file_for(&dir)?;
                     let valid = entry_key == key
-                        && existing_entry.is_some_and(|entry| {
-                            entry.package_id == package.id
-                                && entry.doc_fingerprint == fingerprint
-                                && crates_dir(project_dir)
-                                    .join(&dir)
-                                    .join("units.jsonl")
-                                    .is_file()
-                        });
+                        && units_file.is_file()
+                        && match existing_from_manifest.as_ref() {
+                            Some(entry) => {
+                                entry.package_id == package.id
+                                    && entry.doc_fingerprint == fingerprint
+                            }
+                            None => store_root.is_some(),
+                        };
                     if valid {
                         for unit in &mut units {
                             unit.crate_key = key.clone();
@@ -694,7 +868,7 @@ fn run_sync(
                 }
             }
         } else {
-            let fingerprint = ctx.fingerprint_for(package, &resolved_features, &key)?;
+            let fingerprint = computed_fingerprint;
             let (units, reexport, generated) = ctx.prepare_final_units(
                 package,
                 &key,
@@ -707,8 +881,14 @@ fn run_sync(
             )?;
             (units, reexport, generated, fingerprint)
         };
+        let mut units = units;
+        for unit in &mut units {
+            if unit.crate_key != key {
+                unit.crate_key = key.clone();
+            }
+        }
 
-        let crate_units_path = crates_dir(project_dir).join(&dir).join("units.jsonl");
+        let crate_units_path = ctx.units_file_for(&dir)?;
         let old_units = if generated {
             if crate_units_path.is_file() {
                 match read_project_units(&crate_units_path) {
@@ -728,7 +908,8 @@ fn run_sync(
         };
         let (added, removed, changed, unchanged) = compute_unit_diff(&old_units, &units);
 
-        let crate_auto_path = crates_dir(project_dir).join(&dir).join("auto.jsonl");
+        let crate_auto_path =
+            crate_dir_for_store(project_dir, store_root.as_deref(), &dir)?.join("auto.jsonl");
         let old_auto_exists = crate_auto_path.is_file();
         let old_auto = if old_auto_exists {
             read_auto(&crate_auto_path)
@@ -747,7 +928,8 @@ fn run_sync(
         );
 
         if !manual_cache.contains_key(&crate_name) {
-            let manual_file = manual_path(project_dir, &crate_name)?;
+            let manual_file =
+                manual_path_for_store(project_dir, store_root.as_deref(), &crate_name)?;
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
@@ -830,6 +1012,7 @@ fn run_sync(
 
     let manifest = Manifest {
         format_version: MANIFEST_FORMAT_VERSION,
+        store_root: store_root.clone(),
         target,
         root_crate_key: root_key.clone(),
         crates,
@@ -1023,7 +1206,7 @@ mod tests {
         let old_changed = sync_test_auto("changed", "old source", AutoStatus::Ok, "old changed");
         let old_matching_error = sync_test_auto("new", "new item source", AutoStatus::Error, "");
         write_auto(
-            &auto_path(&project, &existing.crates[old_key]).unwrap(),
+            &auto_path_in(&project, &existing, &existing.crates[old_key]).unwrap(),
             &[old_same, old_changed, old_matching_error],
         )
         .unwrap();
@@ -1141,6 +1324,7 @@ mod tests {
     fn sync_test_manifest(crates: BTreeMap<String, CrateEntry>) -> Manifest {
         Manifest {
             format_version: MANIFEST_FORMAT_VERSION,
+            store_root: None,
             target: TargetConfig {
                 manifest_path: "../Cargo.toml".to_string(),
                 package: "root".to_string(),

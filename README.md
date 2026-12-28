@@ -29,8 +29,8 @@ flowchart LR
 
 | 部分 | 状态 |
 |---|---|
-| `doctor_cli` | 可用命令：extract / translate / eval / map / check-html / run / debug / project（init/sync/translate/status/review/map） |
-| `doctor_core` | 可用：提取、Markdown 保护、翻译后端、map、结构性检查、依赖 crate 翻译项目与人工审阅 |
+| `doctor_cli` | 可用命令：extract / translate / eval / map / check-html / run / debug / project（init/sync/translate/status/review/map）/ archive（add/update/sync/translate/status/review/map/site build） |
+| `doctor_core` | 可用：提取、Markdown 保护、翻译后端、map、结构性检查、依赖 crate 翻译项目与人工审阅、归档 catalog/共享 store/源码获取/站点构建 |
 | `doctor_gui` | ⚠️WIP：实现性可用，基于 gpui-kit 实现界面，还在开发中 |
 | 翻译后端 | `openai` / `hy2-mt` 可接入本地或远程 OpenAI 兼容服务；`mock` 用于测试 |
 | benchmark | ⚠️WIP：实验性可用，L0 结构 gate + chrF++ 回归信号，还在实验中 |
@@ -47,7 +47,8 @@ flowchart LR
 - **格式校验与重试**：检查占位符是否缺失、越界或重复；块级占位符不允许重复，inline 占位符允许重复；空译文或结构损坏时自动重试一次。
 - **增量翻译**：翻译时支持传入 `--existing` 复用已正常翻译的译文；中断前会保存已完成译文。
 - **依赖翻译项目**：`project init/sync/translate/status/review/map` 管理 root 与依赖 crate 的增量翻译、跨版本翻译复用、共享 `manual/<crate_name>.jsonl` 人工修订和单 map 合成；支持冲突报告、`--strict` 校验与人工审阅状态机。
-- **HTML 检查**：`check-html` 检查重复 id、页内/跨页锚点与缺失相对链接，支持 percent-encoded fragment 和源码行号范围，忽略 `script`/`style` 内容。
+- **归档仓库与多 root 站点**：`archive` 管理 `catalog.toml`、多 root 共享 crate store、feature variant、crates.io 源码获取与锁文件固定；`archive site build` 生成带版本目录、`latest/` 重定向、crate 搜索页和 `.nojekyll` 的完整 Pages 站点，并附 GitHub Actions 模板。
+- **HTML 检查**：`check-html` 检查重复 id、页内/跨页锚点与缺失相对链接，支持 percent-encoded fragment 和源码行号范围，忽略 `script`/`style` 内容，并支持 GitHub Pages 项目路径 `--base-path`。
 - **多种翻译后端**：`mock`、`openai`、`hy2-mt` 等，并易于拓展。
 
 ## 环境要求
@@ -290,6 +291,141 @@ cargo run -p doctor_cli -- check-html --html target/doc
 
 当前版本不提供额外的 `project render` 或 `project export` 命令；文档渲染直接由 patched rustdoc 读取 map 完成。
 
+## 归档仓库与站点
+
+`archive` 命令把多个 root crate 放在同一个独立仓库中维护：共享一份 crate 数据目录和人工修订，版本升级时只增量翻译变化条目，并由 GitHub Actions 定时同步、校验、构建和发布到 GitHub Pages。
+
+### 1. 仓库结构
+
+```text
+rustdocs-zh/                      # 归档仓库
+  catalog.toml                    # 跟踪的 root crate、feature/版本策略
+  crates/                         # 多 root 共享 store
+    argon2/0.6.0/<variant>/
+      units.jsonl
+      auto.jsonl
+  manual/                         # 人工修订，按 crate_name 跨版本/跨 variant 共享
+    argon2.jsonl
+  projects/
+    argon2/
+      manifest.json               # store_root = "../../"，crate 条目指向共享 store
+      Cargo.lock                  # 每个 root 固定的依赖解析结果
+  site/                           # 生成的静态站点，不提交
+  target/                         # crate 缓存、vendor 源码、rustdoc 构建缓存，不提交
+  .github/workflows/
+    validate.yml
+    sync-translate.yml
+    deploy-pages.yml
+```
+
+- 同一 crate 版本被不同 root 共用且 resolved features 相同时，多个 `manifest.json` 引用同一个共享目录，units/auto 只生成和翻译一份；共享的 `manual/<crate_name>.jsonl` 不按 variant 拆分。
+- 不同 resolved features 会按 `(resolved_features, target_triple)` 生成不同 `<variant>` 目录，units 共存但共用同一份 manual。
+- 归档模式复用 project 的 `item_id`/`source_hash`、auto/manual 记录格式、状态机、map 冲突规则与翻译 journal；`store_root` 是 manifest 的可选字段，单项目模式仍可使用 `project` 命令。
+
+### 2. catalog 与源码获取
+
+`catalog.toml` 示例：
+
+```toml
+format_version = 1
+
+[[roots]]
+name = "argon2"
+features = ["std"]            # 省略时读取 crate 的 [package.metadata.docs.rs]
+all_features = false
+no_default_features = false
+deps = "auto"                 # none | auto | all | list
+# deps_explicit = ["password_hash", "phc"]  # 仅 deps = "list" 时有效
+version_policy = "latest"     # "latest" 或固定版本如 "0.6.0"
+publish = true                # 默认发布到站点
+```
+
+- `archive add <crate>[@version]` 把 root 加入 catalog、解析版本、获取源码并生成项目；`archive update` 在 `version_policy = "latest"` 时检查并更新版本，固定版本需显式指定 `--crate <name[@version]>` 才会改写策略。
+- root 的 feature 策略优先使用 catalog 显式配置（`features` / `all_features` / `no_default_features` 任一出现即视为显式）；未配置时读取源码中 `[package.metadata.docs.rs]` 的 `features`、`all-features`、`no-default-features` 与 `rustdoc-args`，都没有时使用默认 feature 语义。实际策略和 `resolved_features` 会记录在 `manifest.json` 与 `archive add/update/sync` 输出中。
+- 源码获取按 crates.io API 和 `.crate` 下载地址获取并解包到缓存，再在 `target/vendor/` 下合成供 `cargo metadata`/rustdoc 使用的 wrapper workspace，并为每个 root 生成和保存 `projects/<root>/Cargo.lock`；依赖解析固定在该 lockfile 上，构建可复现。
+- 可用环境变量：`RUSTDOCTOR_OFFLINE=1` 禁止网络请求（只使用本地缓存，适合测试/CI）、`RUSTDOCTOR_CRATE_CACHE=<dir>` 指定 `.crate` 缓存目录（默认 `<archive>/target/crate-cache`）、`RUSTDOCTOR_CRATES_IO_API_URL` 与 `RUSTDOCTOR_CRATE_DOWNLOAD_URL` 覆盖服务地址、`CARGO_HOME` 用于额外查找 Cargo registry 缓存。
+- 本地缓存的 `.crate` 可放在 `<cache>/<name>/<version>/<name>-<version>.crate`、`<cache>/<name>-<version>.crate` 或 Cargo registry cache 中。`archive update --dry-run` 只打印计划，不写 catalog/manifest/lock/Cargo 数据；同步或生成失败时保留旧的 manifest、lock 和已提交数据。
+
+### 3. CLI 工作流
+
+所有 `archive` 子命令都接受全局 `--archive <dir>`，省略时使用当前目录。
+
+```bash
+# 从空仓库开始：建 catalog、项目、依赖 units 和 Cargo.lock
+cargo run -p doctor_cli -- archive add argon2 [--features std,...] \
+  [--all-features] [--no-default-features] [--deps auto|none|all|list] \
+  [--dep <name[@version]>]... [--publish | --no-publish]
+
+# 检查并应用新版本；dry-run 不改任何文件
+cargo run -p doctor_cli -- archive update [--crate <name[@version]>]... [--dry-run]
+
+# 按 catalog 同步（下载/解包、生成 units、刷新 manifest/lock）；--force 强制重新生成
+cargo run -p doctor_cli -- archive sync [--crate <name[@version]>]... [--force]
+
+# 增量翻译所有 root（或指定 root/crate）；共享目录只翻译一次
+cargo run -p doctor_cli -- archive translate [--root <root>]... \
+  [--crate <name[@version]|crate_key>]... --backend mock|openai|hy2-mt \
+  [--limit N] [--force] [--max-chars N] [--prefix TEXT] ...
+
+# 状态与人工审阅（选项与 project status / project review 相同，另支持 --root）
+cargo run -p doctor_cli -- archive status [--json] [--all-crates]
+cargo run -p doctor_cli -- archive review list --root argon2 [--crate <spec>] \
+  [--state active|stale|obsolete|conflict|pending|error|all] [--json]
+cargo run -p doctor_cli -- archive review set --root argon2 --crate argon2 \
+  --item <path-or-item_id> (--translation <text> | --translation-file <file> | --stdin | --accept-auto) \
+  [--kind <kind>] [--note <text>]
+cargo run -p doctor_cli -- archive review clear --root argon2 --crate argon2 \
+  --item <path-or-item_id> [--kind <kind>] [--source-hash sha256:...]
+
+# 按 root 生成单 map（不混入其他 root 的冲突集）
+cargo run -p doctor_cli -- archive map --root argon2 --out out/argon2.map.json [--strict]
+
+# 构建多 root 静态文档站点
+cargo run -p doctor_cli -- archive site build --out site \
+  [--root <root>]... [--versions latest|all|1.2.3,1.1.0] \
+  [--base-path /repo/] [--rustdoc /path/to/patched/rustdoc]
+```
+
+- `archive translate` 默认跳过已有有效 manual 的条目和当前 `(item_id, source_hash)` 已成功的 auto 记录；支持中断保存与下次续跑，`--limit` 限制跨 root 的新模型调用次数。
+- `archive map --out` 是必填参数；`--strict` 语义同 `project map`，失败时不覆盖旧 map。`site build` 内部使用 `target/site-build/` 生成临时 map，不写入 `projects/*/translations.map.json`。
+- 人工修订只写入共享 `manual/<crate_name>.jsonl`。Git 提交内容应仅包含 `catalog.toml`、`projects/*/manifest.json`、`projects/*/Cargo.lock`、`crates/**/units.jsonl`、`crates/**/auto.jsonl` 与 `manual/**/*.jsonl`（以及归档仓库模板 `.github/workflows/` 等仓库自身配置）；不要提交 `target/`、`site/`、原始 rustdoc JSON、`projects/*/translations.map.json` 或构建缓存。
+
+### 4. 站点构建与 GitHub Pages
+
+`archive site build` 输出：
+
+```text
+site/
+  index.html                    # crate 列表/版本/搜索入口
+  crates.json                   # 站点索引元数据
+  docs/<crate>/<version>/...    # 完整 rustdoc 输出（index.html、static.files、search.index 等）
+  docs/<crate>/latest/index.html # 重定向到当前发布版本
+  docs/<crate>/index.html       # 重定向到 latest
+  .nojekyll
+```
+
+- 默认只发布 catalog 中 `publish = true` 的 root；显式 `--root <root>` 可以预览 `publish = false` 的 root。多个 root 引用同一 `(crate, version)` 时只保留一个 variant 并给出 warning。
+- `--versions latest`（默认）发布当前 active 版本；`all` 或逗号分隔的版本列表还会为 manifest 中保留的 inactive 历史版本重建 HTML。
+- `site build` 需要 patched rustdoc：优先 `--rustdoc`，其次 `RUSTDOCTOR_PATCHED_RUSTDOC`，再其次 manifest 的 `target.rustdoc` 或仓库内 `rust/build/*/stage2/bin/rustdoc(.exe)`。HTML 按 crate/version/variant/fingerprint/map 等缓存于 `<archive>/target/site-cache/`；构建完成后对整个 staging 目录执行 `check-html`，失败时不会替换已有 `--out` 站点。
+- `--base-path`（如 GitHub Pages 项目路径 `/repo/`）同时传给站点构建与 `check-html`，用于校验绝对/相对链接、fragment、`meta refresh` 重定向和 Pages 路径；`check-html` 也可单独运行：`cargo run -p doctor_cli -- check-html --html site --base-path /repo/`。
+
+### 5. GitHub Actions 模板
+
+模板位于本仓库 `templates/archive/`，复制到归档仓库根目录后使用：
+
+```text
+templates/archive/.gitignore
+templates/archive/.github/workflows/validate.yml
+templates/archive/.github/workflows/sync-translate.yml
+templates/archive/.github/workflows/deploy-pages.yml
+```
+
+- 将三个 workflow 复制到归档仓库 `.github/workflows/`，将 `.gitignore` 复制为归档仓库根目录 `.gitignore`。
+- 替换模板中的占位符：`RUSTDOCTOR_REPOSITORY`（如改为自己的 fork）、`RUSTDOCTOR_REF`（固定 rustdoctor tag 或 commit SHA）、`PATCHED_RUSTDOC_URL`（固定预编译 patched rustdoc release 下载地址）、`TRANSLATION_BACKEND` / `TRANSLATION_MODEL` / `TRANSLATION_LIMIT`。在仓库 Secrets 中配置 `OPENAI_API_KEY`；Pages 发布来源设置为 GitHub Actions。
+- `validate.yml`：PR 触发，`permissions: contents: read`，不读取密钥、不调用模型、缓存只恢复不写入；运行 `archive status`、各 root 的 `archive map --strict`、`archive review list --state stale/obsolete`，再构建站点并执行 `check-html`。
+- `sync-translate.yml`：`schedule` + `workflow_dispatch`，`concurrency: group: rustdoctor-sync, cancel-in-progress: false`；拆分为 `generate`（无密钥，更新/sync）→ `translate`（唯一持有 `OPENAI_API_KEY` 的 job）→ `commit`（最小 `contents: write`，只提交允许的数据路径，`git pull --rebase` 后提交，禁止 force push、不修改 `manual/`）→ `build-site` / `deploy`。由于 `GITHUB_TOKEN` push 不会触发新的 `push` workflow，构建和部署在同一 workflow 内完成。
+- `deploy-pages.yml`：默认分支 push（数据路径变更）、`workflow_dispatch` 或 `workflow_call` 触发，不调用模型也不改数据；按 crate/数据指纹恢复 HTML 缓存，使用 `actions/configure-pages@v5`、`actions/upload-pages-artifact@v4`、`actions/deploy-pages@v4`，`deploy` job 配置 `environment: github-pages` 与 `pages: write` + `id-token: write`。人工通过 PR 修改 `manual/` 合并后只会重建并发布站点，不会调用翻译 API。
+
 ## CLI 命令
 
 所有命令都通过 `cargo run -p doctor_cli -- <command>` 调用。
@@ -363,10 +499,10 @@ cargo run -p doctor_cli -- map \
 检查 rustdoc 生成的 HTML 目录：
 
 ```bash
-cargo run -p doctor_cli -- check-html --html out/ryu/html
+cargo run -p doctor_cli -- check-html --html out/ryu/html [--base-path /repo/]
 ```
 
-- 检查重复 `id`、缺失的页内/跨页 fragment、缺失的相对链接目标。
+- 检查重复 `id`、缺失的页内/跨页 fragment、缺失的相对链接目标；`--base-path` 用于验证 GitHub Pages 项目站点路径下的根绝对链接、相对链接和 `meta refresh` 重定向（也适用于 `archive site build` 生成的整站目录）。
 - 支持 percent-encoded fragment、源码页行号范围（如 `#1-2`），并忽略 `script`/`style` 内的内容。
 - 单 crate 直接生成 HTML 时根部通常没有 `index.html`，`help.html`/`settings.html` 中指向 `./index.html` 的返回链接会被视为可选，不报错。
 - 用 `cargo rustdoc` 生成时，`--html` 应指向包含 `<crate>/` 与 `src/` 的 `target/doc`，而不是 `target/doc/<crate>`，否则源码页的 `../src/...` 链接会落到扫描根目录之外。
@@ -398,6 +534,29 @@ project map ... --project <project-dir> [--out <map.json>] [--strict]
 ```
 
 `project map` 默认输出 `<project>/translations.map.json`，可将其赋给 `RUSTDOCTOR_TRANSLATIONS` 供 patched rustdoc 使用。`project review` 是 `manual/<crate_name>.jsonl` 的推荐写入入口，支持人工校对、接受自动译文和清理历史记录。
+
+### archive
+
+归档仓库命令组，完整流程见[归档仓库与站点](#归档仓库与站点)：
+
+```text
+rustdoctor archive <add|update|sync|translate|status|review|map|site> [options]
+
+archive add <crate>[@version] [--features <a,b>]... [--all-features]
+  [--no-default-features] [--deps auto|none|all|list] [--dep <spec>]...
+  [--publish | --no-publish]
+archive update [--crate <name[@version]>]... [--dry-run]
+archive sync [--crate <name[@version]>]... [--force]
+archive translate [--root <root>]... [--crate <name[@version]|crate_key>]...
+  [--backend mock|openai|hy2-mt] [--limit N] [--force] [--max-chars N] ...
+archive status [--json] [--all-crates]
+archive review list|set|clear [same options as `project review`, plus --root <root>]
+archive map --root <root> --out <map.json> [--strict]
+archive site build --out <site-dir> [--root <root>]...
+  [--versions latest|all|...] [--base-path /repo/] [--rustdoc <path>]
+```
+
+每个 `archive` 子命令都支持全局 `--archive <dir>`（默认当前目录）。
 
 ### eval
 
@@ -500,6 +659,20 @@ uv run bench/scripts/chrf.py \
 ```
 
 详见 [bench/v0/README.md](bench/v0/README.md) 和 [benchmark v0 设计](docs/plans/2026-12-04-translation-benchmark-v0-design.md)。
+
+## 测试
+
+在仓库根目录运行格式检查与完整测试：
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --no-fail-fast
+```
+
+- 测试覆盖 `doctor_core` 单元测试、阶段 1–5 集成测试与 `doctor_cli`/`doctor_gui` 测试（当前共 173 项）；阶段 5 归档测试使用本地构造的 `.crate` fixture 与 `RUSTDOCTOR_OFFLINE=1` 离线源码模式，不会访问 crates.io。
+- 阶段 5 新增/相关测试文件：`doctor_core/src/archive/{catalog,source,site}.rs` 内置单元测试、`doctor_core/tests/archive_stage5.rs`（add/共享 store/catalog 更新回滚/增量翻译/limit 与中断/站点构建缓存与失败保护）、`doctor_cli/tests/archive_stage5.rs`（archive CLI 端到端与 `check-html --base-path`）、`doctor_cli/tests/archive_workflows.rs`（GitHub Actions 模板与 `.gitignore` 约束）。
+- 站点构建相关集成测试需要 patched rustdoc：优先读取 `RUSTDOCTOR_PATCHED_RUSTDOC`，否则查找仓库内 `rust/build/<host>/stage2/bin/rustdoc(.exe)`（例如本仓库的 `rust/build/x86_64-pc-windows-msvc/stage2/bin/rustdoc.exe`）；找不到时会打印跳过原因并跳过该需要 patched rustdoc 的断言，其余测试仍会执行。
+- `doctor_cli/tests/cli_clap.rs` 覆盖 `archive` 子命令帮助、参数校验、`check-html --base-path` 及互斥/必填选项。
 
 ## 已知限制
 

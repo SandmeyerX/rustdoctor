@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::extract::Unit;
 use crate::project::{
-    AutoRecord, AutoStatus, Manifest, ProjectUnit, absolute_path, auto_path,
-    format_manual_conflict, manual_path, read_auto, read_manifest, read_project_units, scan_manual,
-    select_active_crates, units_path, validate_auto_record, write_auto,
+    AutoRecord, AutoStatus, Manifest, ProjectUnit, absolute_path, auto_path_in,
+    format_manual_conflict, manual_path_in, read_auto, read_manifest, read_project_units,
+    scan_manual, select_active_crates, units_path_in, validate_auto_record, write_auto,
 };
 use crate::translate::{Translator, translate_unit};
 
@@ -135,7 +135,7 @@ pub fn translate_project_with(
         let entry = manifest.crates.get(key).ok_or_else(|| {
             format!("internal error: selected crate {key} is missing from manifest")
         })?;
-        let units_file = units_path(&project_dir, entry)?;
+        let units_file = units_path_in(&project_dir, &manifest, entry)?;
         if !units_file.is_file() {
             return Err(format!(
                 "crate {key}: missing {}; run `project sync` first",
@@ -144,7 +144,7 @@ pub fn translate_project_with(
         }
         let units = read_project_units(&units_file)
             .map_err(|error| format!("crate {key}: failed to read units: {error}"))?;
-        let auto_file = auto_path(&project_dir, entry)?;
+        let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
         let auto = read_auto(&auto_file)
             .map_err(|error| format!("crate {key}: failed to read auto.jsonl: {error}"))?;
         let auto_records: BTreeMap<(String, String), AutoRecord> = auto
@@ -153,7 +153,7 @@ pub fn translate_project_with(
             .collect();
 
         if !manual_cache.contains_key(&entry.crate_name) {
-            let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+            let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
@@ -235,7 +235,7 @@ pub fn translate_project_with(
             let Some(entry) = manifest.crates.get(&key) else {
                 continue;
             };
-            let Ok(units_file) = units_path(&project_dir, entry) else {
+            let Ok(units_file) = units_path_in(&project_dir, &manifest, entry) else {
                 continue;
             };
             if !units_file.is_file() {
@@ -248,7 +248,7 @@ pub fn translate_project_with(
                 ));
                 continue;
             };
-            let Ok(auto_file) = auto_path(&project_dir, entry) else {
+            let Ok(auto_file) = auto_path_in(&project_dir, &manifest, entry) else {
                 continue;
             };
             let Ok(auto) = read_auto(&auto_file) else {
@@ -435,7 +435,7 @@ pub fn translate_project_with(
             .crates
             .get(&loaded_crate.key)
             .ok_or_else(|| format!("crate {} is missing from manifest", loaded_crate.key))?;
-        let auto_file = auto_path(&project_dir, entry)?;
+        let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
         let records: Vec<AutoRecord> = loaded_crate.auto_records.values().cloned().collect();
         write_auto(&auto_file, &records).map_err(|error| {
             format!(
@@ -627,7 +627,7 @@ fn recover_journal(project_dir: &Path, manifest: &Manifest) -> Result<Vec<String
             .crates
             .get(&key)
             .ok_or_else(|| format!("translation journal references unknown crate {key}"))?;
-        let auto_file = auto_path(project_dir, entry)?;
+        let auto_file = auto_path_in(project_dir, &manifest, entry)?;
         let mut records: BTreeMap<(String, String), AutoRecord> = read_auto(&auto_file)
             .map_err(|error| {
                 format!(

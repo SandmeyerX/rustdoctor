@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::project::{
-    AutoRecord, AutoStatus, ManualRecord, ProjectUnit, absolute_path, auto_path,
-    format_manual_conflict, manual_path, path_to_stored, read_auto, read_manifest, read_manual,
-    read_project_units, scan_manual, select_active_crates, units_path, validate_source_hash_format,
-    write_manual,
+    AutoRecord, AutoStatus, ManualRecord, ProjectUnit, absolute_path, auto_path_in,
+    format_manual_conflict, manual_path_in, path_to_stored, read_auto, read_manifest, read_manual,
+    read_project_units, scan_manual, select_active_crates, units_path_in,
+    validate_source_hash_format, write_manual,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,10 +196,11 @@ fn ensure_single_crate(
 
 fn require_units(
     project_dir: &Path,
+    manifest: &crate::project::Manifest,
     crate_key: &str,
     entry: &crate::project::CrateEntry,
 ) -> Result<Vec<ProjectUnit>, String> {
-    let units_file = units_path(project_dir, entry)?;
+    let units_file = units_path_in(project_dir, manifest, entry)?;
     if !units_file.is_file() {
         return Err(format!(
             "crate {crate_key}: missing {}; run `project sync` first",
@@ -324,12 +325,12 @@ pub fn review_list(
         let entry = manifest.crates.get(key).ok_or_else(|| {
             format!("internal error: active crate {key} is missing from manifest")
         })?;
-        let units = require_units(&project_dir, key, entry)?;
-        let auto_file = auto_path(&project_dir, entry)?;
+        let units = require_units(&project_dir, &manifest, key, entry)?;
+        let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
         let auto = read_auto(&auto_file).map_err(|error| format!("crate {key}: {error}"))?;
 
         if !manual_cache.contains_key(&entry.crate_name) {
-            let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+            let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
             let scan = scan_manual(&manual_file)
                 .map_err(|error| format!("crate {key}: invalid shared manual file: {error}"))?;
             if scan.conflicts > 0 {
@@ -498,7 +499,7 @@ pub fn review_set(
         .crates
         .get(&crate_key)
         .ok_or_else(|| format!("internal error: crate {crate_key} is missing from manifest"))?;
-    let units = require_units(&project_dir, &crate_key, entry)?;
+    let units = require_units(&project_dir, &manifest, &crate_key, entry)?;
     let unit = locate_review_unit(&units, &options.item, options.kind.as_deref())?;
 
     let translation = match &options.input {
@@ -512,7 +513,7 @@ pub fn review_set(
             text.clone()
         }
         ReviewTranslationInput::AcceptAuto => {
-            let auto_file = auto_path(&project_dir, entry)?;
+            let auto_file = auto_path_in(&project_dir, &manifest, entry)?;
             let auto =
                 read_auto(&auto_file).map_err(|error| format!("crate {crate_key}: {error}"))?;
             let matching = auto.iter().find(|record| {
@@ -552,7 +553,7 @@ pub fn review_set(
         }
     };
 
-    let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+    let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
     let existing = read_manual(&manual_file)
         .map_err(|error| format!("crate {crate_key}: invalid shared manual file: {error}"))?;
     let previous = existing
@@ -599,7 +600,7 @@ pub fn review_clear(
         .crates
         .get(&crate_key)
         .ok_or_else(|| format!("internal error: crate {crate_key} is missing from manifest"))?;
-    let units = require_units(&project_dir, &crate_key, entry)?;
+    let units = require_units(&project_dir, &manifest, &crate_key, entry)?;
     let unit = locate_review_unit(&units, &options.item, options.kind.as_deref())?;
 
     let target_hash = match &options.source_hash {
@@ -615,7 +616,7 @@ pub fn review_clear(
         None => unit.source_hash.clone(),
     };
 
-    let manual_file = manual_path(&project_dir, &entry.crate_name)?;
+    let manual_file = manual_path_in(&project_dir, &manifest, &entry.crate_name)?;
     let existing = read_manual(&manual_file)
         .map_err(|error| format!("crate {crate_key}: invalid shared manual file: {error}"))?;
     let Some(position) = existing
