@@ -605,7 +605,12 @@ fn cargo_config_lock(lock_path: &Path) -> String {
     format!("resolver.lockfile-path={quoted}")
 }
 
-fn crate_cache_key(entry: &CrateEntry, rustdoc_version: &str, maps_hash: &str) -> String {
+fn crate_cache_key(
+    entry: &CrateEntry,
+    build_triple: &str,
+    rustdoc_version: &str,
+    maps_hash: &str,
+) -> String {
     let cache_material = format!(
         "site_format={}\nhtml_fix={}\ncrate={}@{}\npackage={}\ntriple={}\nfeatures={}\nbackend={}\nfingerprint={}\nmap={}\n",
         SITE_FORMAT_VERSION,
@@ -613,7 +618,7 @@ fn crate_cache_key(entry: &CrateEntry, rustdoc_version: &str, maps_hash: &str) -
         entry.crate_name,
         entry.version,
         entry.package_name,
-        entry.target_triple,
+        build_triple,
         entry.resolved_features.join(","),
         rustdoc_version,
         entry.doc_fingerprint,
@@ -625,6 +630,7 @@ fn crate_cache_key(entry: &CrateEntry, rustdoc_version: &str, maps_hash: &str) -
 fn generate_crate_html(
     archive_dir: &Path,
     candidate: &Candidate,
+    build_triple: &str,
     cargo_target_root: &Path,
     cache_dir: &Path,
     rustdoc: &Path,
@@ -683,7 +689,7 @@ fn generate_crate_html(
     let maps_hash = fs::read(&candidate.map_path)
         .map(|bytes| sha256_hex(&bytes))
         .map_err(|error| format!("{}: {error}", candidate.map_path.display()))?;
-    let cache_key = crate_cache_key(entry, rustdoc_version, &maps_hash);
+    let cache_key = crate_cache_key(entry, build_triple, rustdoc_version, &maps_hash);
     let raw_cache_dir = cache_dir
         .join(&entry.crate_name)
         .join(&entry.version)
@@ -740,7 +746,7 @@ fn generate_crate_html(
             .arg(&crate_manifest)
             .arg("--lib")
             .arg("--target")
-            .arg(&entry.target_triple)
+            .arg(build_triple)
             .arg("--target-dir")
             .arg(&build_target);
         for item in cargo_config_for_vendor(&vendor_dir) {
@@ -781,7 +787,7 @@ fn generate_crate_html(
             ));
         }
 
-        let target_doc_dir = build_target.join(&entry.target_triple).join("doc");
+        let target_doc_dir = build_target.join(build_triple).join("doc");
         // Proc-macro crates are documented for the host and Cargo writes their
         // output directly under `<target-dir>/doc`.
         let host_doc_dir = build_target.join("doc");
@@ -981,6 +987,7 @@ fn build_site_into(
         std::env::var("RUSTDOCTOR_PATCHED_RUSTDOC").ok().as_deref(),
     )?;
     let rustdoc_version = rustdoc_version_line(&rustdoc);
+    let build_triple = crate::project::deps::resolve_host_triple(None)?;
     let cache_root = archive_dir.join("target").join("site-cache").join("docs");
 
     let mut generated = 0usize;
@@ -998,7 +1005,7 @@ fn build_site_into(
         let maps_hash = fs::read(&candidate.map_path)
             .map(|bytes| sha256_hex(&bytes))
             .map_err(|error| format!("{}: {error}", candidate.map_path.display()))?;
-        let cache_key = crate_cache_key(entry, &rustdoc_version, &maps_hash);
+        let cache_key = crate_cache_key(entry, &build_triple, &rustdoc_version, &maps_hash);
         let cache_dir = cache_root
             .join(&entry.crate_name)
             .join(&entry.version)
@@ -1007,6 +1014,7 @@ fn build_site_into(
         generate_crate_html(
             archive_dir,
             candidate,
+            &build_triple,
             &cargo_target_root,
             &cache_root,
             &rustdoc,
