@@ -297,7 +297,7 @@ fn check_link(
     })
 }
 
-fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_html_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let metadata = fs::metadata(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     if !metadata.is_dir() {
         return Err(format!("{}: not a directory", dir.display()));
@@ -351,6 +351,16 @@ fn has_fragment(ids: &HashSet<String>, raw: &str, decoded: &str) -> bool {
     ids.iter().any(|id| percent_decode(id) == decoded)
 }
 
+/// Returns whether `fragment` resolves on a page with the given IDs, using the
+/// same rules as `check-html` (percent decoding and source line ranges).
+pub(crate) fn fragment_matches(ids: &HashSet<String>, fragment: &str) -> bool {
+    if fragment.is_empty() {
+        return true;
+    }
+    let decoded = percent_decode(fragment);
+    has_fragment(ids, fragment, &decoded) || is_source_line_range(&decoded, ids)
+}
+
 fn is_external_href(href: &str) -> bool {
     let lower = href.to_ascii_lowercase();
     lower.starts_with("http://")
@@ -379,6 +389,205 @@ struct PageScan {
     ids: Vec<String>,
     links: Vec<String>,
     redirects: Vec<String>,
+}
+
+pub(crate) fn scan_page_ids(html: &str) -> Vec<String> {
+    scan_html(html).ids
+}
+
+pub(crate) enum HrefAction {
+    Keep,
+    Set(String),
+    Remove,
+}
+
+/// Rewrites `href` attribute values on real HTML tags while leaving script,
+/// style, comments, and all other bytes untouched.
+pub(crate) fn rewrite_hrefs<F>(html: &str, mut action: F) -> Result<String, String>
+where
+    F: FnMut(&str, &str) -> Result<HrefAction, String>,
+{
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut edits: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let Some(relative) = html[i..].find('<') else {
+            break;
+        };
+        i += relative;
+        if html[i..].starts_with("<!--") {
+            if let Some(end) = html[i + 4..].find("-->") {
+                i += 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
+            if let Some(end) = html[i..].find('>') {
+                i += end + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let mut j = i + 1;
+        if j < len && bytes[j] == b'/' {
+            if let Some(end) = html[i..].find('>') {
+                i += end + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if j >= len || !bytes[j].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name_start = j;
+        while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':')
+        {
+            j += 1;
+        }
+        let tag_name = html[name_start..j].to_ascii_lowercase();
+        let mut tag_edits: Vec<(usize, usize, Option<String>)> = Vec::new();
+
+        while j < len {
+            let ws_start = j;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len {
+                break;
+            }
+            if bytes[j] == b'>' {
+                j += 1;
+                break;
+            }
+            if bytes[j] == b'/' {
+                j += 1;
+                continue;
+            }
+            let attr_start = j;
+            while j < len
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'=' | b'>' | b'/')
+            {
+                j += 1;
+            }
+            if j == attr_start {
+                j += 1;
+                continue;
+            }
+            let attr_name = html[attr_start..j].to_ascii_lowercase();
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let mut value_range: Option<(usize, usize, Option<u8>)> = None;
+            if j < len && bytes[j] == b'=' {
+                j += 1;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len {
+                    if bytes[j] == b'"' || bytes[j] == b'\'' {
+                        let quote = bytes[j];
+                        j += 1;
+                        let start = j;
+                        while j < len && bytes[j] != quote {
+                            j += 1;
+                        }
+                        let end = j;
+                        if j < len {
+                            j += 1;
+                        }
+                        value_range = Some((start, end, Some(quote)));
+                    } else {
+                        let start = j;
+                        while j < len
+                            && !bytes[j].is_ascii_whitespace()
+                            && bytes[j] != b'>'
+                            && bytes[j] != b'/'
+                        {
+                            j += 1;
+                        }
+                        value_range = Some((start, j, None));
+                    }
+                }
+            }
+            if attr_name == "href"
+                && let Some((start, end, quote)) = value_range
+            {
+                let decoded = decode_entities(&html[start..end]);
+                match action(&tag_name, &decoded)? {
+                    HrefAction::Keep => {}
+                    HrefAction::Set(value) => {
+                        tag_edits.push((start, end, Some(escape_attr_value(&value, quote))));
+                    }
+                    HrefAction::Remove => {
+                        let attr_end = if quote.is_some() && end < len {
+                            end + 1
+                        } else {
+                            end
+                        };
+                        tag_edits.push((ws_start, attr_end, None));
+                    }
+                }
+            }
+        }
+
+        edits.extend(tag_edits);
+        if tag_name == "script" || tag_name == "style" {
+            let closing = format!("</{tag_name}");
+            if let Some(close) = find_closing_tag(html, &closing, j) {
+                if let Some(end) = html[close..].find('>') {
+                    i = close + end + 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            i = j;
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(html.to_string());
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        if start < cursor || end > html.len() {
+            continue;
+        }
+        out.push_str(&html[cursor..start]);
+        if let Some(replacement) = replacement {
+            out.push_str(&replacement);
+        }
+        cursor = end;
+    }
+    out.push_str(&html[cursor..]);
+    Ok(out)
+}
+
+fn escape_attr_value(value: &str, quote: Option<u8>) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if quote == Some(b'"') => out.push_str("&quot;"),
+            '\'' if quote == Some(b'\'') => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn scan_html(html: &str) -> PageScan {
@@ -576,7 +785,7 @@ fn find_closing_tag(html: &str, needle: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn decode_entities(input: &str) -> String {
+pub(crate) fn decode_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -619,7 +828,7 @@ fn decode_entities(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     if !input.contains('%') {
         return input.to_string();
     }

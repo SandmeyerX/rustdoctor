@@ -308,6 +308,9 @@ fn matching_versions(versions: &[semver::Version], req: &semver::VersionReq) -> 
 
 fn http_get_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut response = ureq::get(url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(120)))
+        .build()
         .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|error| format!("GET {url} failed: {error}"))?;
@@ -1020,6 +1023,69 @@ enum VersionNeed {
     Req(semver::VersionReq),
 }
 
+fn locked_closure_packages(
+    lock_text: &str,
+    root_name: &str,
+    root_version: &str,
+) -> Result<Option<Vec<LockPackage>>, String> {
+    if !lock_has_root(lock_text, root_name, root_version) {
+        return Ok(None);
+    }
+    let packages = parse_lock_packages(lock_text);
+    let mut selected = Vec::new();
+    for package in packages {
+        let Some(source) = package.source.as_deref() else {
+            // Local workspace members such as the synthetic wrapper crates have
+            // no source or checksum and are not vendored from crates.io.
+            continue;
+        };
+        if !source.starts_with("registry+") {
+            return Err(format!(
+                "Cargo.lock package {}@{} uses unsupported source {source:?}; archive source acquisition only supports registry dependencies",
+                package.name, package.version
+            ));
+        }
+        validate_package_name(&package.name)?;
+        validate_version(&package.version)?;
+        selected.push(package);
+    }
+    if !selected
+        .iter()
+        .any(|package| package.name == root_name && package.version == root_version)
+    {
+        return Ok(None);
+    }
+    Ok(Some(selected))
+}
+
+fn vendor_locked_closure(
+    archive_dir: &Path,
+    packages: &[LockPackage],
+    config: &SourceConfig,
+) -> Result<Vec<ResolvedCrate>, String> {
+    let mut seen = HashSet::new();
+    let mut fetched = Vec::new();
+    for package in packages {
+        if !seen.insert((package.name.clone(), package.version.clone())) {
+            continue;
+        }
+        let expected: Vec<String> = package.checksum.clone().into_iter().collect();
+        fetched.push(ensure_vendor_crate(
+            archive_dir,
+            &package.name,
+            &package.version,
+            &expected,
+            config,
+        )?);
+    }
+    fetched.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.version.cmp(&right.version))
+    });
+    Ok(fetched)
+}
+
 fn vendor_crate_closure(
     archive_dir: &Path,
     root_name: &str,
@@ -1029,6 +1095,11 @@ fn vendor_crate_closure(
 ) -> Result<Vec<ResolvedCrate>, String> {
     validate_package_name(root_name)?;
     validate_version(root_version)?;
+    if let Some(lock_text) = lock_text
+        && let Some(locked_packages) = locked_closure_packages(lock_text, root_name, root_version)?
+    {
+        return vendor_locked_closure(archive_dir, &locked_packages, config);
+    }
     let lock_packages = lock_text.map(parse_lock_packages).unwrap_or_default();
     let mut queue = VecDeque::new();
     queue.push_back((
@@ -1220,6 +1291,8 @@ pub fn prepare_workspace(
     root_version: &str,
     existing_lock: Option<&Path>,
     _target_triple: &str,
+    requested_features: &[String],
+    all_features: bool,
     default_features: bool,
     config: &SourceConfig,
 ) -> Result<PreparedWorkspace, String> {
@@ -1247,6 +1320,14 @@ pub fn prepare_workspace(
     let root_dir = root_crate.crate_dir.clone();
     let root_package_name = read_package_name(&root_dir)?;
     let root_crate_names = read_crate_feature_names(&root_dir)?;
+    // Expose only the features selected by the catalog unless --all-features is
+    // requested. Mirroring every root feature makes Cargo resolve optional
+    // dependencies that are never enabled, which breaks lock-driven vendoring.
+    let wrapper_features: Vec<String> = if all_features {
+        root_crate_names.clone()
+    } else {
+        requested_features.to_vec()
+    };
     let docs_rs = read_docs_rs_metadata(&root_dir)?;
     let workspace_dir = archive_dir.join("target").join("workspace").join(root_name);
     if workspace_dir.exists() {
@@ -1261,7 +1342,7 @@ pub fn prepare_workspace(
         wrapper_manifest(
             &root_package_name,
             root_version,
-            &root_crate_names,
+            &wrapper_features,
             default_features,
         ),
     )
@@ -1366,5 +1447,49 @@ checksum = "bbbb"
     fn cargo_config_uses_forward_slashes() {
         let config = cargo_config_for_vendor(Path::new("C:\\tmp\\vendor"));
         assert!(config[1].contains("C:/tmp/vendor"));
+    }
+
+    #[test]
+    fn locked_closure_prefers_only_registry_packages_from_matching_lock() {
+        let lock = r#"
+version = 4
+
+[[package]]
+name = "leaf"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+
+[[package]]
+name = "root"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb"
+
+[[package]]
+name = "ws-wrapper"
+version = "0.0.0"
+dependencies = [
+ "root",
+]
+"#;
+        let selected = locked_closure_packages(lock, "root", "0.2.0")
+            .unwrap()
+            .expect("matching lock");
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].name, "leaf");
+        assert_eq!(selected[1].name, "root");
+        assert!(
+            locked_closure_packages(lock, "root", "0.3.0")
+                .unwrap()
+                .is_none()
+        );
+
+        let git_lock = lock.replace(
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+            "source = \"git+https://example.com/leaf?rev=abc\"",
+        );
+        let error = locked_closure_packages(&git_lock, "root", "0.2.0").unwrap_err();
+        assert!(error.contains("unsupported source"), "{error}");
     }
 }

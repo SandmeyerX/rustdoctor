@@ -214,6 +214,7 @@ pub fn map_project(
                 empty_source_units += 1;
                 continue;
             }
+            let translation = crate::md::ensure_heading_anchors(&unit.source, translation);
             candidates_by_source
                 .entry(unit.source.clone())
                 .or_default()
@@ -223,7 +224,7 @@ pub fn map_project(
                     path: unit.path.clone(),
                     kind: unit.kind.clone(),
                     origin,
-                    translation: translation.to_string(),
+                    translation,
                 });
         }
     }

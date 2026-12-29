@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::archive::catalog::{
     CatalogRoot, read_catalog, read_docs_rs_metadata, resolve_root_features,
 };
+use crate::archive::html_fix::{HTML_FIX_VERSION, repair_crate_html};
 use crate::archive::project_dir_for_root;
 use crate::archive::source::{SourceConfig, cargo_config_for_vendor, vendor_closure_for};
 use crate::hash::sha256_hex;
@@ -602,6 +603,23 @@ fn cargo_config_lock(lock_path: &Path) -> String {
     format!("resolver.lockfile-path={quoted}")
 }
 
+fn crate_cache_key(entry: &CrateEntry, rustdoc_version: &str, maps_hash: &str) -> String {
+    let cache_material = format!(
+        "site_format={}\nhtml_fix={}\ncrate={}@{}\npackage={}\ntriple={}\nfeatures={}\nbackend={}\nfingerprint={}\nmap={}\n",
+        SITE_FORMAT_VERSION,
+        HTML_FIX_VERSION,
+        entry.crate_name,
+        entry.version,
+        entry.package_name,
+        entry.target_triple,
+        entry.resolved_features.join(","),
+        rustdoc_version,
+        entry.doc_fingerprint,
+        maps_hash,
+    );
+    sha256_hex(cache_material.as_bytes())[..16].to_string()
+}
+
 fn generate_crate_html(
     archive_dir: &Path,
     candidate: &Candidate,
@@ -652,23 +670,11 @@ fn generate_crate_html(
     let maps_hash = fs::read(&candidate.map_path)
         .map(|bytes| sha256_hex(&bytes))
         .map_err(|error| format!("{}: {error}", candidate.map_path.display()))?;
-    let cache_material = format!(
-        "site_format={}\ncrate={}@{}\npackage={}\ntriple={}\nfeatures={}\nbackend={}\nfingerprint={}\nmap={}\n",
-        SITE_FORMAT_VERSION,
-        entry.crate_name,
-        entry.version,
-        entry.package_name,
-        entry.target_triple,
-        entry.resolved_features.join(","),
-        rustdoc_version,
-        entry.doc_fingerprint,
-        maps_hash,
-    );
-    let cache_key = &sha256_hex(cache_material.as_bytes())[..16];
+    let cache_key = crate_cache_key(entry, rustdoc_version, &maps_hash);
     let raw_cache_dir = cache_dir
         .join(&entry.crate_name)
         .join(&entry.version)
-        .join(cache_key);
+        .join(&cache_key);
     let cache_hit = cache_dir_ready(&raw_cache_dir, &entry.crate_name);
 
     if let Some(parent) = staging_version_dir.parent() {
@@ -762,16 +768,25 @@ fn generate_crate_html(
             ));
         }
 
-        let raw_doc_dir = build_target.join(&entry.target_triple).join("doc");
-        let crate_index = raw_doc_dir.join(&entry.crate_name).join("index.html");
-        if !crate_index.is_file() {
-            return Err(format!(
-                "cargo rustdoc for {}@{} did not produce {}",
-                entry.package_name,
-                entry.version,
-                crate_index.display()
-            ));
-        }
+        let target_doc_dir = build_target.join(&entry.target_triple).join("doc");
+        // Proc-macro crates are documented for the host and Cargo writes their
+        // output directly under `<target-dir>/doc`.
+        let host_doc_dir = build_target.join("doc");
+        let raw_doc_dir = [target_doc_dir.clone(), host_doc_dir]
+            .into_iter()
+            .find(|dir| dir.join(&entry.crate_name).join("index.html").is_file())
+            .ok_or_else(|| {
+                format!(
+                    "cargo rustdoc for {}@{} did not produce {}",
+                    entry.package_name,
+                    entry.version,
+                    target_doc_dir
+                        .join(&entry.crate_name)
+                        .join("index.html")
+                        .display()
+                )
+            })?;
+        repair_crate_html(&raw_doc_dir, &entry.crate_name)?;
         write_cache_dir(&raw_cache_dir, &raw_doc_dir, &entry.crate_name)?;
         copy_dir_contents(&raw_cache_dir, staging_version_dir)?;
         let _ = fs::remove_dir_all(&build_target);
@@ -970,23 +985,11 @@ fn build_site_into(
         let maps_hash = fs::read(&candidate.map_path)
             .map(|bytes| sha256_hex(&bytes))
             .map_err(|error| format!("{}: {error}", candidate.map_path.display()))?;
-        let cache_material = format!(
-            "site_format={}\ncrate={}@{}\npackage={}\ntriple={}\nfeatures={}\nbackend={}\nfingerprint={}\nmap={}\n",
-            SITE_FORMAT_VERSION,
-            entry.crate_name,
-            entry.version,
-            entry.package_name,
-            entry.target_triple,
-            entry.resolved_features.join(","),
-            rustdoc_version,
-            entry.doc_fingerprint,
-            maps_hash,
-        );
-        let cache_key = &sha256_hex(cache_material.as_bytes())[..16];
+        let cache_key = crate_cache_key(entry, &rustdoc_version, &maps_hash);
         let cache_dir = cache_root
             .join(&entry.crate_name)
             .join(&entry.version)
-            .join(cache_key);
+            .join(&cache_key);
         let cache_existed = cache_dir_ready(&cache_dir, &entry.crate_name);
         generate_crate_html(
             archive_dir,

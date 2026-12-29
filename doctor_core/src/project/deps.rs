@@ -1062,19 +1062,36 @@ fn run_cargo_rustdoc(
     })
 }
 
+fn rustdoc_json_candidates(
+    target_dir: &Path,
+    target_triple: &str,
+    crate_name: &str,
+) -> Vec<PathBuf> {
+    let file = format!("{crate_name}.json");
+    vec![
+        target_dir.join(target_triple).join("doc").join(&file),
+        // Proc-macro crates are documented for the host and Cargo places their
+        // rustdoc output directly under `<target-dir>/doc` even when `--target`
+        // is passed.
+        target_dir.join("doc").join(file),
+    ]
+}
+
 pub fn generate_rustdoc_json(request: &RustdocGenerateRequest<'_>) -> Result<Crate, String> {
-    let json_path = request
-        .target_dir
-        .join(request.target_triple)
-        .join("doc")
-        .join(format!("{}.json", request.crate_name));
-    if json_path.exists() {
-        fs::remove_file(&json_path).map_err(|error| {
-            format!(
-                "failed to remove stale rustdoc JSON {}: {error}",
-                json_path.display()
-            )
-        })?;
+    let json_candidates = rustdoc_json_candidates(
+        request.target_dir,
+        request.target_triple,
+        request.crate_name,
+    );
+    for candidate in &json_candidates {
+        if candidate.exists() {
+            fs::remove_file(candidate).map_err(|error| {
+                format!(
+                    "failed to remove stale rustdoc JSON {}: {error}",
+                    candidate.display()
+                )
+            })?;
+        }
     }
 
     // Packages outside the workspace reject feature flags under the root manifest
@@ -1103,16 +1120,16 @@ pub fn generate_rustdoc_json(request: &RustdocGenerateRequest<'_>) -> Result<Cra
             summarize_output(&output)
         ));
     }
-    if !json_path.is_file() {
+    let Some(json_path) = json_candidates.iter().find(|path| path.is_file()) else {
         return Err(format!(
-            "cargo rustdoc succeeded for {}@{} but did not produce {}",
+            "cargo rustdoc succeeded for {}@{} but did not produce {} (or host-output fallback {})",
             request.crate_name,
             request.version,
-            json_path.display()
+            json_candidates[0].display(),
+            json_candidates[1].display()
         ));
-    }
-    let bytes =
-        fs::read(&json_path).map_err(|error| format!("{}: {error}", json_path.display()))?;
+    };
+    let bytes = fs::read(json_path).map_err(|error| format!("{}: {error}", json_path.display()))?;
     let krate: Crate = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{}: invalid rustdoc JSON: {error}", json_path.display()))?;
     let actual_version = krate.crate_version.as_deref();

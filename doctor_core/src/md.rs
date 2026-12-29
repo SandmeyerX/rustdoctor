@@ -501,6 +501,131 @@ fn derive_id(map: &mut HashMap<String, usize>, candidate: String) -> String {
     id
 }
 
+#[derive(Debug, Clone)]
+struct HeadingRecord {
+    range: Range<usize>,
+    level: u8,
+    explicit_id: Option<String>,
+    slug: String,
+}
+
+fn collect_headings(source: &str) -> Vec<HeadingRecord> {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES;
+    let mut headings = Vec::new();
+    let mut current: Option<HeadingRecord> = None;
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                current = Some(HeadingRecord {
+                    range,
+                    level: level as u8,
+                    explicit_id: id.map(|id| id.to_string()),
+                    slug: String::new(),
+                });
+            }
+            Event::Text(text) => {
+                if let Some(heading) = current.as_mut()
+                    && heading.explicit_id.is_none()
+                {
+                    heading.slug.extend(text.chars().filter_map(slugify));
+                }
+            }
+            Event::Code(code) => {
+                if let Some(heading) = current.as_mut()
+                    && heading.explicit_id.is_none()
+                {
+                    heading.slug.extend(code.chars().filter_map(slugify));
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(heading) = current.take() {
+                    headings.push(heading);
+                }
+            }
+            _ => {}
+        }
+    }
+    headings
+}
+
+/// Ensures translated Markdown headings keep the anchors rustdoc generates for
+/// the source headings.
+///
+/// `md::mask` injects explicit `{#slug}` attributes when translating, but
+/// imported or older translations may lack them. Without the attributes,
+/// rustdoc derives IDs from the translated text and links to source headings
+/// break. Headings are paired in order; if the translation heading structure
+/// does not match the source, it is returned unchanged.
+pub fn ensure_heading_anchors(source: &str, translation: &str) -> String {
+    let source_headings = collect_headings(source);
+    let target_headings = collect_headings(translation);
+    if source_headings.len() != target_headings.len() {
+        return translation.to_string();
+    }
+    if source_headings
+        .iter()
+        .zip(&target_headings)
+        .any(|(source, target)| source.level != target.level)
+    {
+        return translation.to_string();
+    }
+    let mut id_map = HashMap::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for (source, target) in source_headings.iter().zip(&target_headings) {
+        let candidate = source
+            .explicit_id
+            .clone()
+            .unwrap_or_else(|| source.slug.clone());
+        let derived = derive_id(&mut id_map, candidate);
+        if derived.is_empty() {
+            continue;
+        }
+        if let Some(existing) = &target.explicit_id {
+            if existing == &derived {
+                continue;
+            }
+            if let Some(attr_range) = heading_attribute_range(translation, &target.range) {
+                edits.push((attr_range, format!("{{#{derived}}}")));
+            }
+            continue;
+        }
+        if let Some(position) = heading_insertion_position(translation, &target.range) {
+            edits.push((position..position, format!("{{#{derived}}}")));
+        }
+    }
+    if edits.is_empty() {
+        return translation.to_string();
+    }
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut out = String::with_capacity(translation.len() + edits.len() * 12);
+    let mut cursor = 0usize;
+    for (range, replacement) in edits {
+        if range.start < cursor {
+            continue;
+        }
+        out.push_str(&translation[cursor..range.start]);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(&translation[cursor..]);
+    out
+}
+
+fn heading_attribute_range(source: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let slice = source.get(range.clone())?;
+    let trimmed = slice.trim_end_matches(['\n', '\r', ' ', '\t']);
+    let end = range.start + trimmed.len();
+    let open = source.get(range.start..end)?.rfind("{#")?;
+    let close = source.get(range.start + open..end)?.find('}')?;
+    let start = range.start + open;
+    let finish = start + close + 1;
+    Some(start..finish)
+}
+
 fn heading_insertion_position(source: &str, range: &Range<usize>) -> Option<usize> {
     let slice = source.get(range.clone())?;
     let trimmed = slice.trim_end_matches(['\n', '\r']);
@@ -879,6 +1004,35 @@ mod tests {
             "{:?}",
             masked.slots
         );
+    }
+
+    #[test]
+    fn ensure_heading_anchors_restores_source_slugs() {
+        let source = "# Supported Rust versions\n\n## Example\n\n## Example\n\nSetext\n======\n";
+        let translation = "# 支持的 Rust 版本\n\n## 示例\n\n## 示例\n\n集异\n======\n";
+        let fixed = ensure_heading_anchors(source, translation);
+        assert_eq!(
+            fixed,
+            "# 支持的 Rust 版本{#supported-rust-versions}\n\n## 示例{#example}\n\n## 示例{#example-1}\n\n集异{#setext}\n======\n"
+        );
+        assert_eq!(ensure_heading_anchors(source, &fixed), fixed);
+    }
+
+    #[test]
+    fn ensure_heading_anchors_replaces_mismatched_attributes() {
+        let source = "# Example\n";
+        let translation = "# 示例 {#wrong}\n";
+        assert_eq!(
+            ensure_heading_anchors(source, translation),
+            "# 示例 {#example}\n"
+        );
+    }
+
+    #[test]
+    fn ensure_heading_anchors_skips_mismatched_heading_structure() {
+        let source = "# Example\n";
+        let translation = "# 示例\n\n## 额外\n";
+        assert_eq!(ensure_heading_anchors(source, translation), translation);
     }
 
     #[test]

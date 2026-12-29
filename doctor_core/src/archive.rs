@@ -1,6 +1,7 @@
 //! Archive repository support: catalog, shared crate store, site builds.
 
 pub mod catalog;
+mod html_fix;
 pub mod site;
 pub mod source;
 
@@ -343,6 +344,8 @@ fn sync_root_at(
             version,
             lock_path.is_file().then_some(lock_path.as_path()),
             &target_triple,
+            &policy.features,
+            policy.all_features,
             !policy.no_default_features,
             config,
         )?;
