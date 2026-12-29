@@ -19,7 +19,9 @@ use crate::archive::catalog::{
 };
 use crate::archive::html_fix::{HTML_FIX_VERSION, repair_crate_html};
 use crate::archive::project_dir_for_root;
-use crate::archive::source::{SourceConfig, cargo_config_for_vendor, vendor_closure_for};
+use crate::archive::source::{
+    SourceConfig, cargo_config_for_vendor, vendor_closure_for, vendor_lock_packages,
+};
 use crate::hash::sha256_hex;
 use crate::html::{HtmlReport, check_site};
 use crate::project::map::{ProjectMapOptions, map_project};
@@ -635,14 +637,25 @@ fn generate_crate_html(
     let vendor_dir = archive_dir.join("target").join("vendor");
     let crate_dir = vendor_dir.join(format!("{}-{}", entry.package_name, entry.version));
     if !crate_dir.join("Cargo.toml").is_file() {
-        vendor_closure_for(
+        let locked_text = find_lock_for_crate(
             archive_dir,
+            candidate.lock_path.as_deref(),
             &entry.package_name,
             &entry.version,
-            None,
-            config,
         )
-        .map_err(|error| {
+        .and_then(|path| fs::read_to_string(path).ok())
+        .filter(|text| lock_contains_package(text, &entry.package_name, &entry.version));
+        let vendored = match locked_text {
+            Some(lock_text) => vendor_lock_packages(archive_dir, &lock_text, config),
+            None => vendor_closure_for(
+                archive_dir,
+                &entry.package_name,
+                &entry.version,
+                None,
+                config,
+            ),
+        };
+        vendored.map_err(|error| {
             format!(
                 "failed to vendor {}@{} for site build: {error}",
                 entry.package_name, entry.version

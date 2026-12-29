@@ -1023,14 +1023,7 @@ enum VersionNeed {
     Req(semver::VersionReq),
 }
 
-fn locked_closure_packages(
-    lock_text: &str,
-    root_name: &str,
-    root_version: &str,
-) -> Result<Option<Vec<LockPackage>>, String> {
-    if !lock_has_root(lock_text, root_name, root_version) {
-        return Ok(None);
-    }
+fn lock_registry_packages(lock_text: &str) -> Result<Vec<LockPackage>, String> {
     let packages = parse_lock_packages(lock_text);
     let mut selected = Vec::new();
     for package in packages {
@@ -1049,6 +1042,18 @@ fn locked_closure_packages(
         validate_version(&package.version)?;
         selected.push(package);
     }
+    Ok(selected)
+}
+
+fn locked_closure_packages(
+    lock_text: &str,
+    root_name: &str,
+    root_version: &str,
+) -> Result<Option<Vec<LockPackage>>, String> {
+    if !lock_has_root(lock_text, root_name, root_version) {
+        return Ok(None);
+    }
+    let selected = lock_registry_packages(lock_text)?;
     if !selected
         .iter()
         .any(|package| package.name == root_name && package.version == root_version)
@@ -1225,6 +1230,19 @@ pub fn vendor_closure_for(
 ) -> Result<Vec<ResolvedCrate>, String> {
     let archive_dir = absolute_path(archive_dir)?;
     vendor_crate_closure(&archive_dir, name, version, lock_text, config)
+}
+
+/// Ensure every registry package pinned in `lock_text` is vendored under
+/// `<archive>/target/vendor`. Site builds use project lockfiles so generated
+/// HTML always matches the versions recorded in the archive manifest.
+pub fn vendor_lock_packages(
+    archive_dir: &Path,
+    lock_text: &str,
+    config: &SourceConfig,
+) -> Result<Vec<ResolvedCrate>, String> {
+    let archive_dir = absolute_path(archive_dir)?;
+    let packages = lock_registry_packages(lock_text)?;
+    vendor_locked_closure(&archive_dir, &packages, config)
 }
 
 /// Convert a path into the forward-slash form used in Cargo `--config` values.

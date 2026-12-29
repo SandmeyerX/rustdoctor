@@ -1146,6 +1146,10 @@ fn archive_site_build_publishes_versions_cache_and_preserves_previous_site_on_fa
     assert_eq!(report.failed, 0);
     assert!(report.model_calls > 0);
 
+    // A fresh site checkout has no target/vendor yet; site builds must restore
+    // sources from the committed project lockfiles instead of re-resolving them.
+    fs::remove_dir_all(archive.join("target/vendor")).unwrap();
+
     // Publish only rddemo by default, but keep rdplain available for explicit --root.
     let mut catalog = read_catalog(&archive).unwrap();
     let plain_catalog = catalog
